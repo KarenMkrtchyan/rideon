@@ -2,21 +2,21 @@
 
 ## Code Responsibilities:
 
-# Ride Class: Carolyn
+## Ride Class: Carolyn
 
-# JoinRequest Class: Aditi
+## JoinRequest Class: Aditi
 
-# User Class: Alicia 
+## User Class: Alicia 
 
-# RideSearch Class: Nora 
+## RideSearch Class: Nora 
 
-# Chatroom/ChatManager Class: Evelyn
+## Chatroom/ChatManager Class: Evelyn
 
-# CharServer Class: Ruina
+## CharServer Class: Ruina
 
-# ClientHandler Class: Karen
+## ClientHandler Class: Karen
 
-# Message Class: Amanda
+## Message Class: Amanda
 
 ## Getting started
 
