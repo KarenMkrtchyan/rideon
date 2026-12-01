@@ -6,18 +6,13 @@ import java.util.UUID;
  * request's lifecycle through a state machine.
  *
  * State machine:
- *   PENDING -> ACCEPTED  (carpool creator only, when ride is open and has available seats)
- *   PENDING -> DECLINED  (carpool creator only)
+ *   PENDING -> ACCEPTED  (carpool creator only, when ride is open, upcoming, and has seats)
+ *   PENDING -> DECLINED  (carpool creator only, or automatically if the ride is cancelled)
  *   PENDING -> WITHDRAWN (requesting student only)
  *
  * Thread safety: state transitions synchronize on the associated Ride first
  * (then on this JoinRequest) so concurrent acceptances for the same Ride
  * cannot oversell the last available seat.
- *
- * Serialization note: implements Serializable for socket transport. Because
- * User <-> JoinRequest <-> Ride form circular references, use a DTO or a
- * Gson ExclusionStrategy / TypeAdapter when serializing to JSON rather than
- * default Gson serialization.
  */
 public class JoinRequest implements Serializable {
 
@@ -64,23 +59,24 @@ public class JoinRequest implements Serializable {
         }
         requester.requireLoggedIn();
 
-        if (requester.equals(ride.getCreator())) { // Depends on Ride.getCreator() -> returns User
+        if (requester.equals(ride.getCreator())) {
             throw new IllegalArgumentException("Ride creator cannot request to join their own ride.");
         }
-        if (requester.isInRide(ride)) {
+        if (requester.isInRide(ride) || ride.isMember(requester)) {
             throw new IllegalArgumentException("User is already a member of this ride.");
         }
-        if (!ride.isOpen()) { // Depends on Ride.isOpen() -> returns true only if status is OPEN (not full or cancelled)
+        if (!Ride.STATUS_OPEN.equals(ride.getStatus())) {
             throw new IllegalStateException("Cannot request to join: carpool is not open.");
         }
-        if (ride.getSeatsAvail() <= 0) { // Depends on Ride.getSeatsAvail() -> returns int
+        if (ride.getSeatsAvail() <= 0) {
             throw new IllegalStateException("Cannot request to join: carpool has reached full capacity.");
         }
-        if (ride.getDepartureTime() <= System.currentTimeMillis()) { // Depends on Ride.getDepartureTime() -> returns epoch millis
+        if (ride.isPast()) {
             throw new IllegalStateException("Cannot request to join: carpool has already departed.");
         }
         for (JoinRequest existing : requester.getJoinRequests()) {
-            if (existing.getRide().equals(ride) && existing.getStatus() == Status.PENDING) {
+            if (existing.getRide().getRideId().equals(ride.getRideId())
+                    && existing.getStatus() == Status.PENDING) {
                 throw new IllegalStateException("User already has a pending request for this ride.");
             }
         }
@@ -145,17 +141,20 @@ public class JoinRequest implements Serializable {
                 requirePending();
                 requireCreator(actingUser, "accept");
 
-                if (!this.ride.isOpen()) { // Depends on Ride.isOpen() -> returns true only if status is OPEN (not full or cancelled)
+                if (!Ride.STATUS_OPEN.equals(this.ride.getStatus())) {
                     throw new IllegalStateException("Cannot accept request: carpool is no longer open.");
                 }
-                if (this.ride.getDepartureTime() <= System.currentTimeMillis()) { // Depends on Ride.getDepartureTime() -> returns epoch millis
+                if (this.ride.isPast()) {
                     throw new IllegalStateException("Cannot accept request: carpool has already departed.");
                 }
-                if (this.ride.getSeatsAvail() <= 0) { // Depends on Ride.getSeatsAvail() -> returns int
+                if (this.ride.getSeatsAvail() <= 0) {
                     throw new IllegalStateException("Cannot accept request: carpool has reached full capacity.");
                 }
 
-                this.ride.addRider(this.requester); // Depends on Ride.addRider(User) -> adds rider & decrements seatsAvail
+                if (!this.ride.addRider(this.requester)) {
+                    throw new IllegalStateException("Cannot accept request: unable to add rider to carpool.");
+                }
+
                 this.status = Status.ACCEPTED;
                 this.requester.addRide(this.ride);
             }
@@ -163,7 +162,8 @@ public class JoinRequest implements Serializable {
     }
 
     /**
-     * Declines a pending join request and updates its status to DECLINED.
+     * Declines a pending join request, updates its status to DECLINED, and
+     * removes it from the ride's pending requests list.
      *
      * @param actingUser the user attempting to decline (must be logged in and the ride creator)
      * @throws IllegalArgumentException if actingUser is null
@@ -182,12 +182,14 @@ public class JoinRequest implements Serializable {
                 requireCreator(actingUser, "decline");
 
                 this.status = Status.DECLINED;
+                this.ride.removePendingRequest(this);
             }
         }
     }
 
     /**
-     * Withdraws a pending join request and updates its status to WITHDRAWN.
+     * Withdraws a pending join request, updates its status to WITHDRAWN, and
+     * removes it from the ride's pending requests list.
      *
      * @param actingUser the user attempting to withdraw (must be logged in and the requester)
      * @throws IllegalArgumentException if actingUser is null
@@ -208,6 +210,7 @@ public class JoinRequest implements Serializable {
                 }
 
                 this.status = Status.WITHDRAWN;
+                this.ride.removePendingRequest(this);
             }
         }
     }
@@ -230,6 +233,7 @@ public class JoinRequest implements Serializable {
 
     public Status getStatus() {
         synchronized (this) {
+            syncStatusWithRide();
             return this.status;
         }
     }
@@ -271,7 +275,14 @@ public class JoinRequest implements Serializable {
     // Private helpers
     // =====================================================================
 
+    private void syncStatusWithRide() {
+        if (this.status == Status.PENDING && Ride.STATUS_CANCELLED.equals(this.ride.getStatus())) {
+            this.status = Status.DECLINED;
+        }
+    }
+
     private void requirePending() {
+        syncStatusWithRide();
         if (this.status != Status.PENDING) {
             throw new IllegalStateException(
                     "Only a PENDING request can be modified (current status: " + this.status + ").");
@@ -279,7 +290,7 @@ public class JoinRequest implements Serializable {
     }
 
     private void requireCreator(User actingUser, String action) {
-        if (!actingUser.equals(this.ride.getCreator())) { // Depends on Ride.getCreator() -> returns User
+        if (!actingUser.equals(this.ride.getCreator())) {
             throw new SecurityException("Only the carpool creator can " + action + " a request.");
         }
     }
