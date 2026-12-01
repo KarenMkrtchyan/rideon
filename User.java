@@ -4,12 +4,15 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.security.spec.InvalidKeySpecException;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
 import java.util.UUID;
 
 import javax.crypto.SecretKeyFactory;
@@ -24,9 +27,22 @@ import javax.crypto.spec.PBEKeySpec;
  *  - Track authentication status (logged in / out, failed attempts, temporary lockout)
  *  - Provide the contact email for notifications
  *
- * Thread safety: the server is multithreaded, so all methods that read or change
- * session state are synchronized on the User instance, and the uniqueness registry
- * is guarded by a shared static lock.
+ * Storage: accounts live in the Supabase Postgres "users" table (see users_table.sql).
+ * The database is the source of truth for uniqueness and for failed-login / lockout
+ * state, so it stays correct across server restarts and across multiple User objects
+ * for the same account. Whether a user is logged in is session state and is kept
+ * only in memory (store the User object in the HttpSession after a successful login()).
+ *
+ * Getting a User:
+ *  - User.register(username, email, password)   create a new account
+ *  - User.findByEmail(email)                    load an account (e.g. on the login page)
+ *  - User.findByID(userID)                      load an account by its ID
+ *
+ * Connection settings come from environment variables so no passwords end up in git:
+ *  SUPABASE_DB_URL       e.g. jdbc:postgresql://<host>:5432/postgres?sslmode=require
+ *  SUPABASE_DB_USER      e.g. postgres (or the pooler user Supabase shows you)
+ *  SUPABASE_DB_PASSWORD  your database password
+ * Requires the PostgreSQL JDBC driver (org.postgresql:postgresql) on the classpath.
  */
 public class User implements Serializable {
 
@@ -42,41 +58,59 @@ public class User implements Serializable {
     private static final int HASH_KEY_LENGTH_BITS = 256;
     private static final int SALT_LENGTH_BYTES = 16;
 
-    // ---------- Uniqueness registry (shared across all users) ----------
-    // Mirrors the UNIQUE constraints that should also exist on the users table in the database.
-    private static final Object REGISTRY_LOCK = new Object();
-    private static final Set<String> TAKEN_USERNAMES = new HashSet<>();
-    private static final Set<String> TAKEN_EMAILS = new HashSet<>();
+    private static final String DB_URL_ENV = "SUPABASE_DB_URL";
+    private static final String DB_USER_ENV = "SUPABASE_DB_USER";
+    private static final String DB_PASSWORD_ENV = "SUPABASE_DB_PASSWORD";
+    private static final String UNIQUE_VIOLATION_STATE = "23505";
+
+    private static final String SELECT_COLUMNS =
+            "select user_id, username, email, password_hash, password_salt, "
+                    + "failed_login_attempts, lockout_until from users ";
 
     // ---------- Identity & credentials ----------
     private final String userID;
     private final String username;
     private final String email;
     // transient: never included when a User is sent over a socket (e.g. as a Message sender)
-    // or turned into JSON by Gson. Save them to the database through the getters instead.
+    // or turned into JSON by Gson.
     private final transient String passwordHash;   // never the plain-text password
     private final transient String passwordSalt;
 
     // ---------- Authentication state ----------
-    private boolean isLoggedIn;
-    private int failedLoginAttempts;
-    private long lockoutUntil;           // epoch millis; 0 means not locked
+    private boolean isLoggedIn;                    // session only, not stored in the database
+    private int failedLoginAttempts;               // mirrored from the database
+    private long lockoutUntil;                     // epoch millis; 0 means not locked
 
     // ---------- Composition ----------
     private final List<JoinRequest> joinRequests;   // requests this user has sent
     private final List<Ride> rides;                 // ride groups this user is in (as creator or rider)
 
     // =====================================================================
-    // Construction
+    // Construction (private: use register() or findByEmail() / findByID())
     // =====================================================================
 
+    private User(String userID, String username, String email, String passwordHash,
+                 String passwordSalt, int failedLoginAttempts, long lockoutUntil) {
+        this.userID = userID;
+        this.username = username;
+        this.email = email;
+        this.passwordHash = passwordHash;
+        this.passwordSalt = passwordSalt;
+        this.isLoggedIn = false;                   // users are logged out by default
+        this.failedLoginAttempts = failedLoginAttempts;
+        this.lockoutUntil = lockoutUntil;
+        this.joinRequests = new ArrayList<>();
+        this.rides = new ArrayList<>();
+    }
+
     /**
-     * Creates a brand-new account (registration).
-     * Rejects the account if the username or email is already in use.
+     * Creates a brand-new account and saves it to the database.
+     * The new user starts logged out.
      *
-     * @throws IllegalArgumentException if any field is invalid or a duplicate
+     * @throws IllegalArgumentException if a field is invalid, or the username / email is taken
+     * @throws SQLException if the database can't be reached
      */
-    public User(String username, String email, String password) {
+    public static User register(String username, String email, String password) throws SQLException {
         validateUsername(username);
         validateEmail(email);
         validatePassword(password);
@@ -84,54 +118,93 @@ public class User implements Serializable {
         String normalizedUsername = username.trim();
         String normalizedEmail = email.trim().toLowerCase();
 
-        reserveIdentity(normalizedUsername, normalizedEmail);
+        // Friendly early check. The unique constraints below are what actually guarantee it.
+        if (isUsernameTaken(normalizedUsername)) {
+            throw new IllegalArgumentException("Username is already taken.");
+        }
+        if (isEmailTaken(normalizedEmail)) {
+            throw new IllegalArgumentException("Email is already registered.");
+        }
 
-        this.userID = UUID.randomUUID().toString();
-        this.username = normalizedUsername;
-        this.email = normalizedEmail;
-        this.passwordSalt = generateSalt();
-        this.passwordHash = hashPassword(password, this.passwordSalt);
+        String newUserID = UUID.randomUUID().toString();
+        String salt = generateSalt();
+        String hash = hashPassword(password, salt);
 
-        this.isLoggedIn = false;
-        this.failedLoginAttempts = 0;
-        this.lockoutUntil = 0;
-        this.joinRequests = new ArrayList<>();
-        this.rides = new ArrayList<>();
+        String sql = "insert into users (user_id, username, email, password_hash, password_salt) "
+                + "values (?::uuid, ?, ?, ?, ?)";
+        try (Connection conn = getConnection();
+             PreparedStatement stmt = conn.prepareStatement(sql)) {
+            stmt.setString(1, newUserID);
+            stmt.setString(2, normalizedUsername);
+            stmt.setString(3, normalizedEmail);
+            stmt.setString(4, hash);
+            stmt.setString(5, salt);
+            stmt.executeUpdate();
+        } catch (SQLException e) {
+            // Two people registering the same name at the same moment: the database rejects one.
+            if (UNIQUE_VIOLATION_STATE.equals(e.getSQLState())) {
+                String message = e.getMessage();
+                if (message != null && message.contains("email")) {
+                    throw new IllegalArgumentException("Email is already registered.");
+                }
+                throw new IllegalArgumentException("Username is already taken.");
+            }
+            throw e;
+        }
+
+        return new User(newUserID, normalizedUsername, normalizedEmail, hash, salt, 0, 0);
     }
 
     /**
-     * Rebuilds an existing account from stored data (e.g. a row loaded from the database).
-     * The hash and salt come straight from storage; no plain-text password is involved.
-     * The user always starts logged out.
+     * Loads an account by email.
      *
-     * @throws IllegalArgumentException if the username or email is already loaded
+     * @return the user, or null if no account has that email
+     * @throws SQLException if the database can't be reached
      */
-    public User(String userID, String username, String email, String passwordHash, String passwordSalt) {
+    public static User findByEmail(String email) throws SQLException {
+        if (email == null || email.isBlank()) {
+            return null;
+        }
+        String sql = SELECT_COLUMNS + "where email = ?";
+        try (Connection conn = getConnection();
+             PreparedStatement stmt = conn.prepareStatement(sql)) {
+            stmt.setString(1, email.trim().toLowerCase());
+            return readOneUser(stmt);
+        }
+    }
+
+    /**
+     * Loads an account by its userID.
+     *
+     * @return the user, or null if no account has that ID
+     * @throws SQLException if the database can't be reached
+     */
+    public static User findByID(String userID) throws SQLException {
         if (userID == null || userID.isBlank()) {
-            throw new IllegalArgumentException("User ID is required.");
+            return null;
         }
-        if (passwordHash == null || passwordHash.isBlank() || passwordSalt == null || passwordSalt.isBlank()) {
-            throw new IllegalArgumentException("Stored password hash and salt are required.");
+        String sql = SELECT_COLUMNS + "where user_id = ?::uuid";
+        try (Connection conn = getConnection();
+             PreparedStatement stmt = conn.prepareStatement(sql)) {
+            stmt.setString(1, userID);
+            return readOneUser(stmt);
         }
-        validateUsername(username);
-        validateEmail(email);
+    }
 
-        String normalizedUsername = username.trim();
-        String normalizedEmail = email.trim().toLowerCase();
+    /** @return true if the username is already in use (case-insensitive) */
+    public static boolean isUsernameTaken(String username) throws SQLException {
+        if (username == null || username.isBlank()) {
+            return false;
+        }
+        return rowExists("select 1 from users where lower(username) = lower(?)", username.trim());
+    }
 
-        reserveIdentity(normalizedUsername, normalizedEmail);
-
-        this.userID = userID;
-        this.username = normalizedUsername;
-        this.email = normalizedEmail;
-        this.passwordHash = passwordHash;
-        this.passwordSalt = passwordSalt;
-
-        this.isLoggedIn = false;
-        this.failedLoginAttempts = 0;
-        this.lockoutUntil = 0;
-        this.joinRequests = new ArrayList<>();
-        this.rides = new ArrayList<>();
+    /** @return true if the email is already in use (case-insensitive) */
+    public static boolean isEmailTaken(String email) throws SQLException {
+        if (email == null || email.isBlank()) {
+            return false;
+        }
+        return rowExists("select 1 from users where email = ?", email.trim().toLowerCase());
     }
 
     // =====================================================================
@@ -141,13 +214,17 @@ public class User implements Serializable {
     /**
      * Checks the email and password against the stored credentials.
      * On a match the user is marked logged in and the failed-attempt counter resets.
-     * On a mismatch the attempt is rejected and counted; after MAX_FAILED_ATTEMPTS
-     * the account is locked for LOCKOUT_DURATION_MS.
-     * Does not change any of the user's account data.
+     * On a mismatch the attempt is rejected and counted in the database; after
+     * MAX_FAILED_ATTEMPTS the account is locked for LOCKOUT_DURATION_MS.
+     * Only the login-attempt columns are written; the account's data never changes.
      *
      * @return true if login succeeded, false if rejected (bad credentials or locked)
+     * @throws SQLException if the database can't be reached
      */
-    public synchronized boolean Login(String email, String password) {
+    public synchronized boolean login(String email, String password) throws SQLException {
+        // Another server thread may have recorded failures for this account, so start fresh.
+        refreshLoginState();
+
         if (isLockedOut()) {
             return false;
         }
@@ -163,9 +240,8 @@ public class User implements Serializable {
                 this.passwordHash.getBytes(StandardCharsets.UTF_8));
 
         if (emailMatches && passwordMatches) {
+            resetFailedAttempts();
             this.isLoggedIn = true;
-            this.failedLoginAttempts = 0;
-            this.lockoutUntil = 0;
             return true;
         }
 
@@ -177,7 +253,7 @@ public class User implements Serializable {
      * Ends the active session. The user is treated as logged out and must log in
      * again before taking any further action. Does not change the user's account data.
      */
-    public synchronized void Logout() {
+    public synchronized void logout() {
         this.isLoggedIn = false;
     }
 
@@ -206,13 +282,7 @@ public class User implements Serializable {
         if (this.lockoutUntil == 0) {
             return false;
         }
-        if (System.currentTimeMillis() >= this.lockoutUntil) {
-            // Lock has expired; give the user a fresh set of attempts.
-            this.lockoutUntil = 0;
-            this.failedLoginAttempts = 0;
-            return false;
-        }
-        return true;
+        return System.currentTimeMillis() < this.lockoutUntil;
     }
 
     /** @return milliseconds left on the lockout, or 0 if not locked */
@@ -242,16 +312,6 @@ public class User implements Serializable {
     /** Contact email used for notifications. */
     public String getEmail() {
         return this.email;
-    }
-
-    /** For persisting to the database only. Never send this to the client. */
-    public String getPasswordHash() {
-        return this.passwordHash;
-    }
-
-    /** For persisting to the database only. Never send this to the client. */
-    public String getPasswordSalt() {
-        return this.passwordSalt;
     }
 
     // =====================================================================
@@ -306,41 +366,6 @@ public class User implements Serializable {
     }
 
     // =====================================================================
-    // Account removal
-    // =====================================================================
-
-    /**
-     * Frees this user's username and email so they can be used again.
-     * Call when the account is deleted.
-     */
-    public void releaseIdentity() {
-        synchronized (REGISTRY_LOCK) {
-            TAKEN_USERNAMES.remove(this.username.toLowerCase());
-            TAKEN_EMAILS.remove(this.email);
-        }
-    }
-
-    /** @return true if the username is already in use (case-insensitive) */
-    public static boolean isUsernameTaken(String username) {
-        if (username == null) {
-            return false;
-        }
-        synchronized (REGISTRY_LOCK) {
-            return TAKEN_USERNAMES.contains(username.trim().toLowerCase());
-        }
-    }
-
-    /** @return true if the email is already in use (case-insensitive) */
-    public static boolean isEmailTaken(String email) {
-        if (email == null) {
-            return false;
-        }
-        synchronized (REGISTRY_LOCK) {
-            return TAKEN_EMAILS.contains(email.trim().toLowerCase());
-        }
-    }
-
-    // =====================================================================
     // Identity: users are equal if they share a userID
     // =====================================================================
 
@@ -368,30 +393,105 @@ public class User implements Serializable {
     }
 
     // =====================================================================
-    // Private helpers
+    // Private helpers: database
     // =====================================================================
 
-    private void recordFailedAttempt() {
-        this.failedLoginAttempts++;
-        if (this.failedLoginAttempts >= MAX_FAILED_ATTEMPTS) {
-            this.lockoutUntil = System.currentTimeMillis() + LOCKOUT_DURATION_MS;
+    private static Connection getConnection() throws SQLException {
+        String url = System.getenv(DB_URL_ENV);
+        if (url == null || url.isBlank()) {
+            throw new SQLException("Environment variable " + DB_URL_ENV + " is not set.");
+        }
+        return DriverManager.getConnection(url, System.getenv(DB_USER_ENV), System.getenv(DB_PASSWORD_ENV));
+    }
+
+    private static User readOneUser(PreparedStatement stmt) throws SQLException {
+        try (ResultSet rs = stmt.executeQuery()) {
+            if (!rs.next()) {
+                return null;
+            }
+            return new User(
+                    rs.getString("user_id"),
+                    rs.getString("username"),
+                    rs.getString("email"),
+                    rs.getString("password_hash"),
+                    rs.getString("password_salt"),
+                    rs.getInt("failed_login_attempts"),
+                    rs.getLong("lockout_until"));
         }
     }
 
-    /** Atomically claims both the username and email, or rejects the account. */
-    private static void reserveIdentity(String username, String email) {
-        String usernameKey = username.toLowerCase();
-        synchronized (REGISTRY_LOCK) {
-            if (TAKEN_USERNAMES.contains(usernameKey)) {
-                throw new IllegalArgumentException("Username is already taken.");
+    private static boolean rowExists(String sql, String value) throws SQLException {
+        try (Connection conn = getConnection();
+             PreparedStatement stmt = conn.prepareStatement(sql)) {
+            stmt.setString(1, value);
+            try (ResultSet rs = stmt.executeQuery()) {
+                return rs.next();
             }
-            if (TAKEN_EMAILS.contains(email)) {
-                throw new IllegalArgumentException("Email is already registered.");
-            }
-            TAKEN_USERNAMES.add(usernameKey);
-            TAKEN_EMAILS.add(email);
         }
     }
+
+    /** Re-reads failed attempts and lockout time from the database. */
+    private void refreshLoginState() throws SQLException {
+        String sql = "select failed_login_attempts, lockout_until from users where user_id = ?::uuid";
+        try (Connection conn = getConnection();
+             PreparedStatement stmt = conn.prepareStatement(sql)) {
+            stmt.setString(1, this.userID);
+            try (ResultSet rs = stmt.executeQuery()) {
+                if (rs.next()) {
+                    this.failedLoginAttempts = rs.getInt("failed_login_attempts");
+                    this.lockoutUntil = rs.getLong("lockout_until");
+                }
+            }
+        }
+    }
+
+    /**
+     * Adds one failed attempt in a single atomic update, so two login requests at the
+     * same time can't both read "4" and both write "5". If an old lockout has already
+     * expired, counting starts over from zero.
+     */
+    private void recordFailedAttempt() throws SQLException {
+        String expiredLock = "(lockout_until > 0 and lockout_until <= ?)";
+        String currentCount = "(case when " + expiredLock + " then 0 else failed_login_attempts end)";
+        String sql = "update users set "
+                + "failed_login_attempts = " + currentCount + " + 1, "
+                + "lockout_until = case when " + currentCount + " + 1 >= ? then ? "
+                + "when " + expiredLock + " then 0 else lockout_until end "
+                + "where user_id = ?::uuid "
+                + "returning failed_login_attempts, lockout_until";
+
+        long now = System.currentTimeMillis();
+        try (Connection conn = getConnection();
+             PreparedStatement stmt = conn.prepareStatement(sql)) {
+            stmt.setLong(1, now);                          // expiredLock in failed_login_attempts
+            stmt.setLong(2, now);                          // expiredLock in lockout_until's count
+            stmt.setInt(3, MAX_FAILED_ATTEMPTS);
+            stmt.setLong(4, now + LOCKOUT_DURATION_MS);
+            stmt.setLong(5, now);                          // expiredLock in the else-branch
+            stmt.setString(6, this.userID);
+            try (ResultSet rs = stmt.executeQuery()) {
+                if (rs.next()) {
+                    this.failedLoginAttempts = rs.getInt("failed_login_attempts");
+                    this.lockoutUntil = rs.getLong("lockout_until");
+                }
+            }
+        }
+    }
+
+    private void resetFailedAttempts() throws SQLException {
+        String sql = "update users set failed_login_attempts = 0, lockout_until = 0 where user_id = ?::uuid";
+        try (Connection conn = getConnection();
+             PreparedStatement stmt = conn.prepareStatement(sql)) {
+            stmt.setString(1, this.userID);
+            stmt.executeUpdate();
+        }
+        this.failedLoginAttempts = 0;
+        this.lockoutUntil = 0;
+    }
+
+    // =====================================================================
+    // Private helpers: validation and hashing
+    // =====================================================================
 
     private static void validateUsername(String username) {
         if (username == null || username.isBlank()) {

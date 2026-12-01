@@ -19,26 +19,26 @@ public class UserTest {
         System.out.println("   URL found: " + url);
 
         System.out.println("2. Finding or creating the test user...");
-        User user = User.FindByEmail(TEST_EMAIL);
+        User user = User.findByEmail(TEST_EMAIL);
         if (user == null) {
-            user = User.Register(TEST_USERNAME, TEST_EMAIL, TEST_PASSWORD);
+            user = User.register(TEST_USERNAME, TEST_EMAIL, TEST_PASSWORD);
             System.out.println("   Created " + user);
         } else {
             System.out.println("   Already exists: " + user);
         }
 
         System.out.println("3. Logging in with the WRONG password...");
-        boolean wrongResult = user.Login(TEST_EMAIL, "not-the-password");
-        System.out.println("   Login returned " + wrongResult + " (should be false)");
+        boolean wrongResult = user.login(TEST_EMAIL, "not-the-password");
+        System.out.println("   login returned " + wrongResult + " (should be false)");
 
         System.out.println("4. Logging in with the RIGHT password...");
-        boolean rightResult = user.Login(TEST_EMAIL, TEST_PASSWORD);
-        System.out.println("   Login returned " + rightResult + " (should be true)");
-        System.out.println("   IsLoggedIn = " + user.IsLoggedIn());
+        boolean rightResult = user.login(TEST_EMAIL, TEST_PASSWORD);
+        System.out.println("   login returned " + rightResult + " (should be true)");
+        System.out.println("   isLoggedIn = " + user.isLoggedIn());
 
         System.out.println("5. Logging out...");
-        user.Logout();
-        System.out.println("   IsLoggedIn = " + user.IsLoggedIn() + " (should be false)");
+        user.logout();
+        System.out.println("   isLoggedIn = " + user.isLoggedIn() + " (should be false)");
 
         if (!wrongResult && rightResult) {
             System.out.println("\nAll good! Refresh the users table in Supabase to see the row.");
