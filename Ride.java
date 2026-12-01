@@ -1,4 +1,7 @@
+import java.time.Duration;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -8,57 +11,79 @@ import java.util.UUID;
  * A carpool group on RideOn.
  *
  * Has-a User (creator), a list of User (riders), and a list of pending JoinRequests.
- * Seat changes are synchronized so two students can never take the same last seat.
+ * Every change to seats, riders, or status is synchronized, so two students can never
+ * take the same last seat.
+ *
+ * NOTE: seatsAvail, pickup, destination, status, and departureTime are package-private
+ * (and volatile) on purpose, because RideSearch reads them directly. Don't change them
+ * from outside this class; use the methods below. RideSearch and Ride must stay in the
+ * same package. pickup and destination are Coordinates (the class RideSearch already uses).
  */
 public class Ride {
 
-    public enum Status { OPEN, FULL, CANCELLED }
+    // Status values from the detailed design (RideSearch compares status to "open")
+    public static final String STATUS_OPEN = "open";
+    public static final String STATUS_FULL = "full";
+    public static final String STATUS_CANCELLED = "cancelled";
 
     public static final int MIN_PASSENGER_LIMIT = 2;
     public static final int MAX_PASSENGER_LIMIT = 6;
 
+    // ---- fields read directly by RideSearch (package-private, volatile) ----
+    volatile int seatsAvail;
+    volatile Coordinate pickup;
+    volatile Coordinate destination;
+    volatile String status;
+    volatile LocalDateTime departureTime;
+
+    // ---- everything else is private ----
     private final String rideId;
     private final User creator;
-    private final int passengerLimit;   // total people in the car, creator included
-    private int seatsAvail;
-    private String pickup;
-    private String destination;
-    private LocalDateTime departureTime;
-    private Status status;
+    private final int passengerLimit;    // total people in the car, creator included
+    private final Duration estimatedRideTime;  // optional, may be null
     private final List<User> riders;               // approved members, creator included
     private final List<JoinRequest> pendingRequests;
 
     // ---------- creation ----------
 
     /** Creates a new ride group. Rejects invalid input (see validate). */
-    public static Ride createRide(User creator, String pickup, String destination,
+    public static Ride createRide(User creator, Coordinate pickup, Coordinate destination,
                                   LocalDateTime departureTime, int passengerLimit) {
-        validate(creator, pickup, destination, departureTime, passengerLimit);
-        return new Ride(UUID.randomUUID().toString(), creator, pickup, destination,
-                        departureTime, passengerLimit);
+        return createRide(creator, pickup, destination, departureTime, passengerLimit, null);
     }
 
-    private Ride(String rideId, User creator, String pickup, String destination,
-                 LocalDateTime departureTime, int passengerLimit) {
+    /** Same as above, with an estimated ride time (may be null). */
+    public static Ride createRide(User creator, Coordinate pickup, Coordinate destination,
+                                  LocalDateTime departureTime, int passengerLimit,
+                                  Duration estimatedRideTime) {
+        validate(creator, pickup, destination, departureTime, passengerLimit, estimatedRideTime);
+        return new Ride(UUID.randomUUID().toString(), creator, pickup, destination,
+                        departureTime, passengerLimit, estimatedRideTime);
+    }
+
+    private Ride(String rideId, User creator, Coordinate pickup, Coordinate destination,
+                 LocalDateTime departureTime, int passengerLimit, Duration estimatedRideTime) {
         this.rideId = rideId;
         this.creator = creator;
         this.pickup = pickup;
         this.destination = destination;
         this.departureTime = departureTime;
         this.passengerLimit = passengerLimit;
+        this.estimatedRideTime = estimatedRideTime;
         this.riders = new ArrayList<>();
         this.riders.add(creator);                 // creator takes the first seat
         this.seatsAvail = passengerLimit - 1;
         this.pendingRequests = new ArrayList<>();
-        this.status = Status.OPEN;
+        this.status = STATUS_OPEN;
     }
 
-    private static void validate(User creator, String pickup, String destination,
-                                 LocalDateTime departureTime, int passengerLimit) {
+    private static void validate(User creator, Coordinate pickup, Coordinate destination,
+                                 LocalDateTime departureTime, int passengerLimit,
+                                 Duration estimatedRideTime) {
         if (creator == null) {
             throw new IllegalArgumentException("A ride needs a creator.");
         }
-        if (pickup == null || pickup.isBlank() || destination == null || destination.isBlank()) {
+        if (pickup == null || destination == null) {
             throw new IllegalArgumentException("Pickup and destination are required.");
         }
         if (departureTime == null || !departureTime.isAfter(LocalDateTime.now())) {
@@ -68,20 +93,35 @@ public class Ride {
             throw new IllegalArgumentException("Passenger limit must be between "
                     + MIN_PASSENGER_LIMIT + " and " + MAX_PASSENGER_LIMIT + ".");
         }
+        if (estimatedRideTime != null && (estimatedRideTime.isNegative() || estimatedRideTime.isZero())) {
+            throw new IllegalArgumentException("Estimated ride time must be positive.");
+        }
     }
 
     // ---------- core functions ----------
 
-    /** Cancels the ride. Pending requests are cleared; caller should notify members. */
-    public synchronized void cancelRide(User requestedBy) {
+    /**
+     * Cancels the ride (creator only) and clears pending requests.
+     * Returns the riders who should be notified (everyone except the creator), plus the
+     * students with pending requests, so the notifications layer can message them.
+     * Returns an empty list if the ride was already cancelled.
+     */
+    public synchronized List<User> cancelRide(User requestedBy) {
         if (!creator.equals(requestedBy)) {
             throw new SecurityException("Only the creator can cancel this ride.");
         }
-        if (status == Status.CANCELLED) {
-            return;
+        if (STATUS_CANCELLED.equals(status)) {
+            return Collections.emptyList();
         }
-        status = Status.CANCELLED;
+        List<User> toNotify = membersExceptCreator();
+        for (JoinRequest r : pendingRequests) {
+            if (!toNotify.contains(r.getRequester())) {
+                toNotify.add(r.getRequester());
+            }
+        }
+        status = STATUS_CANCELLED;
         pendingRequests.clear();
+        return toNotify;
     }
 
     /** Returns a readable summary of the ride (what the group-details pop-up shows). */
@@ -89,10 +129,13 @@ public class Ride {
         StringBuilder sb = new StringBuilder();
         sb.append("Ride ").append(rideId).append('\n')
           .append("Status: ").append(status).append('\n')
-          .append("Pickup: ").append(pickup).append('\n')
-          .append("Destination: ").append(destination).append('\n')
-          .append("Departure: ").append(departureTime).append('\n')
-          .append("Seats available: ").append(seatsAvail)
+          .append("Meetup (pickup): ").append(describe(pickup)).append('\n')
+          .append("Destination: ").append(describe(destination)).append('\n')
+          .append("Departure: ").append(departureTime).append('\n');
+        if (estimatedRideTime != null) {
+            sb.append("Estimated ride time: ").append(estimatedRideTime.toMinutes()).append(" min\n");
+        }
+        sb.append("Seats available: ").append(seatsAvail)
           .append(" of ").append(passengerLimit).append('\n')
           .append("Riders: ");
         for (int i = 0; i < riders.size(); i++) {
@@ -110,25 +153,29 @@ public class Ride {
         if (!riders.remove(user)) {
             throw new IllegalStateException("User is not in this ride.");
         }
-        seatsAvail++;
-        if (status == Status.FULL) {
-            status = Status.OPEN;                 // a seat opened up, so it's joinable again
+        if (!STATUS_CANCELLED.equals(status)) {
+            seatsAvail++;
+            if (STATUS_FULL.equals(status)) {
+                status = STATUS_OPEN;             // a seat opened up, so it's joinable again
+            }
         }
         // TODO (User/DB teammate): remove this ride from the user's list of rides.
+        // TODO (chat teammate): close the leaving user's ClientHandler socket.
     }
 
     /** Creates a pending join request and returns it. */
     public synchronized JoinRequest requestToJoin(User user) {
-        if (status != Status.OPEN) {
-            throw new IllegalStateException("This ride is not open for requests.");
-        }
-        if (riders.contains(user)) {
-            throw new IllegalStateException("You are already in this ride.");
-        }
-        for (JoinRequest r : pendingRequests) {
-            if (r.getRequester().equals(user)) {
-                throw new IllegalStateException("You already have a pending request for this ride.");
+        if (!canRequestToJoin(user)) {
+            if (isPastLocked()) {
+                throw new IllegalStateException("This ride has already departed.");
             }
+            if (!STATUS_OPEN.equals(status)) {
+                throw new IllegalStateException("This ride is not open for requests.");
+            }
+            if (riders.contains(user)) {
+                throw new IllegalStateException("You are already in this ride.");
+            }
+            throw new IllegalStateException("You already have a pending request for this ride.");
         }
         JoinRequest request = new JoinRequest(this, user);
         pendingRequests.add(request);
@@ -139,17 +186,19 @@ public class Ride {
 
     /**
      * Adds a rider and takes a seat. Synchronized, so two accepts racing for the
-     * last seat result in exactly one success. Marks the ride FULL at zero seats.
+     * last seat result in exactly one success. Marks the ride full at zero seats.
+     * Also clears the new rider's own pending request.
      * Returns false (and changes nothing) if the ride can't take the user.
      */
     public synchronized boolean addRider(User user) {
-        if (status != Status.OPEN || seatsAvail <= 0 || riders.contains(user)) {
+        if (!STATUS_OPEN.equals(status) || isPastLocked() || seatsAvail <= 0 || riders.contains(user)) {
             return false;
         }
         riders.add(user);
         seatsAvail--;
+        pendingRequests.removeIf(r -> r.getRequester().equals(user));   // their request is resolved
         if (seatsAvail == 0) {
-            status = Status.FULL;
+            status = STATUS_FULL;
         }
         return true;
     }
@@ -161,18 +210,78 @@ public class Ride {
 
     // ---------- edits (creator only, for the Edit button) ----------
 
-    public synchronized void editRide(User requestedBy, String newPickup, String newDestination,
-                                      LocalDateTime newDepartureTime) {
+    /**
+     * Edits the pickup, destination, and departure time. The passenger limit is fixed
+     * because changing it would break seat counts.
+     * Returns the riders to notify that the carpool changed (everyone except the creator).
+     */
+    public synchronized List<User> editRide(User requestedBy, Coordinate newPickup,
+                                            Coordinate newDestination, LocalDateTime newDepartureTime) {
         if (!creator.equals(requestedBy)) {
             throw new SecurityException("Only the creator can edit this ride.");
         }
-        if (status == Status.CANCELLED) {
+        if (STATUS_CANCELLED.equals(status)) {
             throw new IllegalStateException("Cancelled rides can't be edited.");
         }
-        validate(creator, newPickup, newDestination, newDepartureTime, passengerLimit);
+        validate(creator, newPickup, newDestination, newDepartureTime, passengerLimit, estimatedRideTime);
         this.pickup = newPickup;
         this.destination = newDestination;
         this.departureTime = newDepartureTime;
+        return membersExceptCreator();
+    }
+
+    // ---------- map helpers ----------
+
+    /** True if the departure time has passed. */
+    public synchronized boolean isPast() {
+        return isPastLocked();
+    }
+
+    /** Map page rule: only open, upcoming carpools are shown (not full, cancelled, or past). */
+    public synchronized boolean isVisibleOnMap() {
+        return STATUS_OPEN.equals(status) && !isPastLocked();
+    }
+
+    /**
+     * Group-details pop-up rule: the Request to Join button is hidden if the user is already
+     * in the carpool or already requested, and the ride must be open and upcoming.
+     */
+    public synchronized boolean canRequestToJoin(User user) {
+        if (!STATUS_OPEN.equals(status) || isPastLocked() || riders.contains(user)) {
+            return false;
+        }
+        for (JoinRequest r : pendingRequests) {
+            if (r.getRequester().equals(user)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Filter panel rule for date, time, and seats. Any argument may be null to skip that filter.
+     * date: ride must depart on this date. earliestTime: ride must depart at or after it.
+     * minSeats: ride must have at least this many seats left.
+     * (Pickup/destination filtering is RideSearch's job.)
+     */
+    public synchronized boolean matchesFilters(LocalDate date, LocalTime earliestTime, Integer minSeats) {
+        if (date != null && !departureTime.toLocalDate().equals(date)) {
+            return false;
+        }
+        if (earliestTime != null && departureTime.toLocalTime().isBefore(earliestTime)) {
+            return false;
+        }
+        if (minSeats != null && seatsAvail < minSeats) {
+            return false;
+        }
+        return true;
+    }
+
+    // ---------- chat access ----------
+
+    /** Only approved members of a non-cancelled ride may use its chat. */
+    public synchronized boolean canAccessChat(User user) {
+        return !STATUS_CANCELLED.equals(status) && riders.contains(user);
     }
 
     // ---------- getters ----------
@@ -180,11 +289,12 @@ public class Ride {
     public String getRideId()                { return rideId; }
     public User getCreator()                 { return creator; }
     public int getPassengerLimit()           { return passengerLimit; }
-    public synchronized int getSeatsAvail()  { return seatsAvail; }
-    public synchronized String getPickup()   { return pickup; }
-    public synchronized String getDestination() { return destination; }
-    public synchronized LocalDateTime getDepartureTime() { return departureTime; }
-    public synchronized Status getStatus()   { return status; }
+    public int getSeatsAvail()               { return seatsAvail; }
+    public String getStatus()                { return status; }
+    public LocalDateTime getDepartureTime()  { return departureTime; }
+    public Coordinate getPickup()            { return pickup; }
+    public Coordinate getDestination()       { return destination; }
+    public Duration getEstimatedRideTime()   { return estimatedRideTime; }
     public synchronized boolean isMember(User user) { return riders.contains(user); }
 
     public synchronized List<User> getRiders() {
@@ -192,5 +302,21 @@ public class Ride {
     }
     public synchronized List<JoinRequest> getPendingRequests() {
         return Collections.unmodifiableList(new ArrayList<>(pendingRequests));
+    }
+
+    // ---------- internal ----------
+
+    private boolean isPastLocked() {
+        return !departureTime.isAfter(LocalDateTime.now());
+    }
+
+    private List<User> membersExceptCreator() {
+        List<User> others = new ArrayList<>(riders);
+        others.remove(creator);
+        return others;
+    }
+
+    private static String describe(Coordinate c) {
+        return c == null ? "unknown" : c.latitude + ", " + c.longitude;
     }
 }
