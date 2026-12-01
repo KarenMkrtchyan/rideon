@@ -5,6 +5,7 @@ import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.UUID;
 
 /**
@@ -77,6 +78,115 @@ public class Ride {
         this.status = STATUS_OPEN;
     }
 
+    /**
+     * Rebuilds a ride that was saved earlier (used when the backend starts and loads the
+     * Carpools and Carpool members tables). Unlike createRide, this keeps the saved rideId,
+     * seats, status, and riders exactly as stored, and it allows a departure time in the past.
+     *
+     * Parameters line up with the database columns: rideId = Carpool Id, creator = Creator Id,
+     * pickup = Start/Meetup location, destination = End location, departureTime = Start time,
+     * estimatedRideTime = Estimated ride time, passengerLimit = Capacity,
+     * seatsAvail = Seats available, status = Status, riders = Carpool members
+     * (the creator must be in this list, in the order they joined).
+     *
+     * Throws IllegalArgumentException if the saved data doesn't make sense, for example
+     * seats that don't match the riders, or a status of "full" with seats left. The loading
+     * code should catch that, log the bad row, and keep loading the others.
+     *
+     * Pending requests are added afterward with restorePendingRequest, because a JoinRequest
+     * needs the Ride to exist first.
+     */
+    public static Ride fromDatabase(String rideId, User creator, Coordinate pickup, Coordinate destination,
+                                    LocalDateTime departureTime, int passengerLimit,
+                                    Duration estimatedRideTime, int seatsAvail, String status,
+                                    List<User> riders) {
+        if (rideId == null || rideId.isBlank()) {
+            throw new IllegalArgumentException("A saved ride needs a rideId.");
+        }
+        String where = "Saved ride " + rideId + ": ";
+        if (creator == null) {
+            throw new IllegalArgumentException(where + "missing creator.");
+        }
+        if (pickup == null || destination == null) {
+            throw new IllegalArgumentException(where + "missing pickup or destination.");
+        }
+        if (departureTime == null) {
+            throw new IllegalArgumentException(where + "missing departure time.");
+        }
+        if (passengerLimit < MIN_PASSENGER_LIMIT || passengerLimit > MAX_PASSENGER_LIMIT) {
+            throw new IllegalArgumentException(where + "capacity must be between "
+                    + MIN_PASSENGER_LIMIT + " and " + MAX_PASSENGER_LIMIT + ".");
+        }
+        if (estimatedRideTime != null && (estimatedRideTime.isNegative() || estimatedRideTime.isZero())) {
+            throw new IllegalArgumentException(where + "estimated ride time must be positive.");
+        }
+        if (riders == null || riders.isEmpty()) {
+            throw new IllegalArgumentException(where + "missing members.");
+        }
+        for (int i = 0; i < riders.size(); i++) {
+            User u = riders.get(i);
+            if (u == null) {
+                throw new IllegalArgumentException(where + "a member is missing.");
+            }
+            if (riders.subList(0, i).contains(u)) {
+                throw new IllegalArgumentException(where + "the same user is listed twice.");
+            }
+        }
+        if (!riders.contains(creator)) {
+            throw new IllegalArgumentException(where + "the creator must be one of the members.");
+        }
+        if (riders.size() > passengerLimit) {
+            throw new IllegalArgumentException(where + "more members than capacity.");
+        }
+        String st = status == null ? "" : status.trim().toLowerCase(Locale.ROOT);
+        if (!st.equals(STATUS_OPEN) && !st.equals(STATUS_FULL) && !st.equals(STATUS_CANCELLED)) {
+            throw new IllegalArgumentException(where + "status must be open, full, or cancelled.");
+        }
+        if (seatsAvail < 0 || seatsAvail > passengerLimit - 1) {
+            throw new IllegalArgumentException(where + "seats available is out of range.");
+        }
+        if (!st.equals(STATUS_CANCELLED)) {
+            if (seatsAvail != passengerLimit - riders.size()) {
+                throw new IllegalArgumentException(where + "seats available doesn't match the members.");
+            }
+            if (st.equals(STATUS_FULL) != (seatsAvail == 0)) {
+                throw new IllegalArgumentException(where + "status doesn't match the seats available.");
+            }
+        }
+        Ride ride = new Ride(rideId, creator, pickup, destination, departureTime,
+                             passengerLimit, estimatedRideTime);
+        ride.riders.clear();
+        ride.riders.addAll(riders);
+        ride.seatsAvail = seatsAvail;
+        ride.status = st;
+        return ride;
+    }
+
+    /**
+     * Attaches a pending JoinRequest that was loaded from the database to a ride that was
+     * rebuilt with fromDatabase. (New requests from students go through requestToJoin.)
+     * Rejects a request from someone already in the ride, a second request from the same
+     * student, and any request on a cancelled ride.
+     */
+    public synchronized void restorePendingRequest(JoinRequest request) {
+        if (request == null || request.getRequester() == null) {
+            throw new IllegalArgumentException("A saved request needs a requester.");
+        }
+        if (STATUS_CANCELLED.equals(status)) {
+            throw new IllegalStateException("A cancelled ride has no pending requests.");
+        }
+        User requester = request.getRequester();
+        if (riders.contains(requester)) {
+            throw new IllegalStateException("That user is already in this ride.");
+        }
+        for (JoinRequest r : pendingRequests) {
+            if (r.getRequester().equals(requester)) {
+                throw new IllegalStateException("That user already has a pending request for this ride.");
+            }
+        }
+        pendingRequests.add(request);
+    }
+
     private static void validate(User creator, Coordinate pickup, Coordinate destination,
                                  LocalDateTime departureTime, int passengerLimit,
                                  Duration estimatedRideTime) {
@@ -101,15 +211,13 @@ public class Ride {
     // ---------- core functions ----------
 
     /**
-     * Cancels the ride (creator only) and clears pending requests.
+     * Cancels the ride (cancelRide() from the design) and clears pending requests.
+     * Does not check who is asking, so use cancelRide(User) when a student pressed Cancel.
      * Returns the riders who should be notified (everyone except the creator), plus the
      * students with pending requests, so the notifications layer can message them.
      * Returns an empty list if the ride was already cancelled.
      */
-    public synchronized List<User> cancelRide(User requestedBy) {
-        if (!creator.equals(requestedBy)) {
-            throw new SecurityException("Only the creator can cancel this ride.");
-        }
+    public synchronized List<User> cancelRide() {
         if (STATUS_CANCELLED.equals(status)) {
             return Collections.emptyList();
         }
@@ -122,6 +230,14 @@ public class Ride {
         status = STATUS_CANCELLED;
         pendingRequests.clear();
         return toNotify;
+    }
+
+    /** Same as cancelRide(), but only the creator may cancel; anyone else gets a SecurityException. */
+    public synchronized List<User> cancelRide(User requestedBy) {
+        if (!creator.equals(requestedBy)) {
+            throw new SecurityException("Only the creator can cancel this ride.");
+        }
+        return cancelRide();
     }
 
     /** Returns a readable summary of the ride (what the group-details pop-up shows). */
@@ -145,7 +261,11 @@ public class Ride {
         return sb.toString();
     }
 
-    /** Removes a rider from the group. The creator cannot leave, only cancel. */
+    /**
+     * Removes a rider from this ride only. The creator cannot leave, only cancel.
+     * Saving the change to the database and closing the user's chat connection are done
+     * by the caller (canAccessChat returns false for them as soon as this returns).
+     */
     public synchronized void leaveRide(User user) {
         if (creator.equals(user)) {
             throw new IllegalStateException("The creator can't leave; cancel the ride instead.");
@@ -159,8 +279,6 @@ public class Ride {
                 status = STATUS_OPEN;             // a seat opened up, so it's joinable again
             }
         }
-        // TODO (User/DB teammate): remove this ride from the user's list of rides.
-        // TODO (chat teammate): close the leaving user's ClientHandler socket.
     }
 
     /** Creates a pending join request and returns it. */
