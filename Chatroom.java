@@ -2,21 +2,26 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
+import java.util.HashSet;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 public class Chatroom {
+
     private final Ride ride;
     private final List<Message> messageList;
+    private final Set<String> messageIds;
     private final Set<ClientHandler> connectedClients;
     private final ExecutorService threadManager;
     private volatile boolean closed;
 
     public Chatroom(Ride ride) {
         this.ride = Objects.requireNonNull(ride);
-        this.messageList = Collections.synchronizedList(new ArrayList<>());
+        this.messageList = new ArrayList<>();
+        this.messageIds = new HashSet<>();
         this.connectedClients = ConcurrentHashMap.newKeySet();
         this.threadManager = Executors.newSingleThreadExecutor();
         this.closed = false;
@@ -25,56 +30,91 @@ public class Chatroom {
     }
 
     public synchronized void sendMessage(Message msg) {
-        if (closed) 
-        {
+        if (closed) {
             throw new IllegalStateException("Chatroom is closed.");
         }
 
-        if (msg == null) 
-        {
+        if (msg == null) {
             throw new IllegalArgumentException("Message cannot be null.");
         }
 
-        // TODO: Confirm getter signatures once Message.java is implemented.
-
-        if (msg.getText() == null || msg.getText().isBlank()) 
-        {
-            throw new IllegalArgumentException("Message cannot be empty.");
+        if (!ride.getRideId().equals(msg.getRideId())) {
+            throw new IllegalArgumentException(
+                "Message belongs to a different ride."
+            );
         }
 
-        if (!canAccess(msg.getSender())) 
-        {
+        if (!canAccess(msg.getSender())) {
             throw new SecurityException("Chat access denied.");
         }
 
-        // TODO: ClientHandler must verify that the sender matches
-        // the authenticated user before calling this method.
-
         threadManager.execute(() -> {
-            if (!canAccess(msg.getSender())) 
-            {
-                return;
+            synchronized (this) {
+                if (!canAccess(msg.getSender())) {
+                    return;
+                }
+
+                if (!messageIds.add(msg.getMessageId())) {
+                    return;
+                }
+
+                // TODO: Persist message to Supabase.
+
+                messageList.add(msg);
             }
 
-            // TODO: Save message to Supabase with the associated ride ID.
-
-            messageList.add(msg);
             broadcastMessage(msg);
         });
     }
 
-    public List<Message> loadMessages() {
-        // TODO: Retrieve persisted message history from Supabase.
-        // Internal use only: callers must verify access before calling.
-
-        synchronized (messageList) {
-            return new ArrayList<>(messageList);
+    public void sendMessage(ClientHandler client, Message msg) {
+        if (client == null || msg == null) {
+            throw new IllegalArgumentException(
+                "Client and message are required."
+            );
         }
+
+        if (client.getChatroom() != this ||
+            !connectedClients.contains(client)) {
+            throw new SecurityException(
+                "Client is not connected to this chatroom."
+            );
+        }
+
+        if (!msg.isSentBy(client.getUser())) {
+            throw new SecurityException("Invalid message sender.");
+        }
+
+        if (!canAccess(client.getUser())) {
+            throw new SecurityException("Chat access denied.");
+        }
+
+        if (!getRideId().equals(msg.getRideId())) {
+            throw new IllegalArgumentException(
+                "Message belongs to a different ride."
+            );
+        }
+
+        Message authenticatedMessage = Message.create(
+            getRideId(),
+            client.getUser(),
+            msg.getText()
+        );
+
+        sendMessage(authenticatedMessage);
     }
 
-    public List<Message> loadMessages(User user) {
-        if (!canAccess(user)) 
-        {
+    public synchronized List<Message> loadMessages() {
+        // TODO: Retrieve persisted message history from Supabase.
+
+        List<Message> history = new ArrayList<>(messageList);
+        Collections.sort(history);
+
+        return history;
+    }
+
+    public synchronized List<Message> loadMessages(User user) {
+        if (!canAccess(user)) {
             throw new SecurityException("Chat access denied.");
         }
 
@@ -82,13 +122,13 @@ public class Chatroom {
     }
 
     public boolean canAccess(User user) {
-        if (closed || user == null) 
-        {
+        if (closed || user == null) {
             return false;
         }
 
-        if (!user.isLoggedIn()) 
-        {
+        // TODO: Synchronize User login state with Supabase authentication.
+
+        if (!user.isLoggedIn()) {
             return false;
         }
 
@@ -96,95 +136,107 @@ public class Chatroom {
     }
 
     public synchronized void addClient(ClientHandler client) {
-        if (closed) 
-        {
+        if (closed) {
             throw new IllegalStateException("Chatroom is closed.");
         }
 
-        if (client == null) 
-        {
-            throw new IllegalArgumentException("Client cannot be null.");
+        if (client == null) {
+            throw new IllegalArgumentException(
+                "Client cannot be null."
+            );
         }
 
-        if (client.getChatroom() != this) 
-        {
+        if (client.getChatroom() != this) {
             throw new IllegalArgumentException("Incorrect chatroom.");
         }
 
-        if (!canAccess(client.getUser())) 
-        {
+        if (!canAccess(client.getUser())) {
             throw new SecurityException("Chat access denied.");
         }
 
-        if (connectedClients.contains(client)) 
-        {
+        if (connectedClients.contains(client)) {
             return;
         }
 
-        if (connectedClients.size() >= ride.getPassengerLimit()) 
-        {
+        for (ClientHandler existingClient : connectedClients) {
+            if (existingClient.getUser().equals(client.getUser())) {
+                throw new IllegalStateException(
+                    "User is already connected."
+                );
+            }
+        }
+
+        if (connectedClients.size() >= ride.getPassengerLimit()) {
             throw new IllegalStateException("Chatroom is full.");
         }
 
-        for (ClientHandler existingClient : connectedClients) 
-        {
-            if (existingClient.getUser().equals(client.getUser())) 
-            {
-                throw new IllegalStateException("User is already connected.");
-            }
-        }
         connectedClients.add(client);
     }
 
-    public void removeClient(ClientHandler client) 
-    {
-        if (client != null) 
-        {
+    public void removeClient(ClientHandler client) {
+        if (client != null) {
             connectedClients.remove(client);
         }
     }
 
     private void disconnectClient(ClientHandler client) {
-        removeClient(client);
+        if (!connectedClients.remove(client)) {
+            return;
+        }
+
         try {
-            // TODO: ClientHandler.close() implementation pending.
             client.close();
         } catch (RuntimeException e) {
-            System.err.println("Failed to close client: " + e.getMessage());
+            System.err.println(
+                "Failed to close client: " + e.getMessage()
+            );
         }
     }
 
     public void removeUser(User user) {
-        if (user == null) 
-        {
+        if (user == null) {
             return;
         }
 
-        for (ClientHandler client : connectedClients) 
-        {
-            if (client.getUser().equals(user)) 
-            {
+        for (ClientHandler client : connectedClients) {
+            if (client.getUser().equals(user)) {
+                disconnectClient(client);
+            }
+        }
+    }
+
+    public void removeUnauthorizedClients() {
+        for (ClientHandler client : connectedClients) {
+            if (!canAccess(client.getUser())) {
                 disconnectClient(client);
             }
         }
     }
 
     private void broadcastMessage(Message msg) {
-        for (ClientHandler client : connectedClients) 
-        {
-            if (closed) 
-            {
+        for (ClientHandler client : connectedClients) {
+            if (closed) {
                 return;
             }
 
-            if (!canAccess(client.getUser())) 
-            {
+            if (!canAccess(client.getUser())) {
                 disconnectClient(client);
                 continue;
             }
 
+            if (!connectedClients.contains(client)) {
+                continue;
+            }
+
+            if (!client.isRunning()) {
+                continue;
+            }
+
+            if (msg.isSentBy(client.getUser())) {
+                continue;
+            }
+
             try {
-                // TODO: ClientHandler.sendMessages() implementation pending.
                 client.sendMessages(msg);
             } catch (RuntimeException e) {
                 disconnectClient(client);
@@ -194,8 +246,7 @@ public class Chatroom {
 
     public void closeRoom() {
         synchronized (this) {
-            if (closed) 
-            {
+            if (closed) {
                 return;
             }
 
@@ -203,12 +254,16 @@ public class Chatroom {
             threadManager.shutdownNow();
         }
 
-        for (ClientHandler client : connectedClients) 
-        {
+        for (ClientHandler client : connectedClients) {
             disconnectClient(client);
         }
 
         connectedClients.clear();
+    }
+
+    public boolean awaitTermination(long timeout, TimeUnit unit)
+            throws InterruptedException {
+        return threadManager.awaitTermination(timeout, unit);
     }
 
     public Ride getRide() {
@@ -223,7 +278,7 @@ public class Chatroom {
         return connectedClients.size();
     }
 
-    public int getMessageCount() {
+    public synchronized int getMessageCount() {
         return messageList.size();
     }
 
