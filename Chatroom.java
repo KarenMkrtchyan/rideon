@@ -1,3 +1,4 @@
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -23,10 +24,27 @@ public class Chatroom {
         this.messageList = new ArrayList<>();
         this.messageIds = new HashSet<>();
         this.connectedClients = ConcurrentHashMap.newKeySet();
-        this.threadManager = Executors.newSingleThreadExecutor();
         this.closed = false;
 
-        // TODO: Initialize message history from Supabase.
+        try {
+            List<Message> savedMessages =
+                Message.loadForRide(ride.getRideId());
+
+            for (Message msg : savedMessages) {
+                if (messageIds.add(msg.getMessageId())) {
+                    messageList.add(msg);
+                }
+            }
+
+            Collections.sort(messageList);
+
+        } catch (SQLException e) {
+            throw new IllegalStateException(
+                "Failed to load chat history.", e
+            );
+        }
+
+        this.threadManager = Executors.newSingleThreadExecutor();
     }
 
     public synchronized void sendMessage(Message msg) {
@@ -35,7 +53,9 @@ public class Chatroom {
         }
 
         if (msg == null) {
-            throw new IllegalArgumentException("Message cannot be null.");
+            throw new IllegalArgumentException(
+                "Message cannot be null."
+            );
         }
 
         if (!ride.getRideId().equals(msg.getRideId())) {
@@ -48,26 +68,42 @@ public class Chatroom {
             throw new SecurityException("Chat access denied.");
         }
 
-        threadManager.execute(() -> {
-            synchronized (this) {
-                if (!canAccess(msg.getSender())) {
-                    return;
-                }
-
-                if (!messageIds.add(msg.getMessageId())) {
-                    return;
-                }
-
-                // TODO: Persist message to Supabase.
-
-                messageList.add(msg);
-            }
-
-            broadcastMessage(msg);
-        });
+        threadManager.execute(() -> processMessage(msg));
     }
 
-    public void sendMessage(ClientHandler client, Message msg) {
+    private void processMessage(Message msg) {
+        synchronized (this) {
+            if (closed || !canAccess(msg.getSender())) {
+                return;
+            }
+
+            if (messageIds.contains(msg.getMessageId())) {
+                return;
+            }
+        }
+
+        try {
+            msg.save();
+        } catch (SQLException e) {
+            System.err.println(
+                "Failed to save message " + msg.getMessageId()
+            );
+            return;
+        }
+
+        synchronized (this) {
+            messageIds.add(msg.getMessageId());
+            messageList.add(msg);
+        }
+
+        if (!closed) {
+            broadcastMessage(msg);
+        }
+    }
+
+    public synchronized void sendMessage(
+            ClientHandler client, Message msg) {
+
         if (client == null || msg == null) {
             throw new IllegalArgumentException(
                 "Client and message are required."
@@ -105,11 +141,8 @@ public class Chatroom {
     }
 
     public synchronized List<Message> loadMessages() {
-        // TODO: Retrieve persisted message history from Supabase.
-
         List<Message> history = new ArrayList<>(messageList);
         Collections.sort(history);
-
         return history;
     }
 
@@ -126,7 +159,8 @@ public class Chatroom {
             return false;
         }
 
-        // TODO: Synchronize User login state with Supabase authentication.
+        // TODO: Unify Supabase token authentication
+        // with User's session-based login state.
 
         if (!user.isLoggedIn()) {
             return false;
@@ -147,7 +181,9 @@ public class Chatroom {
         }
 
         if (client.getChatroom() != this) {
-            throw new IllegalArgumentException("Incorrect chatroom.");
+            throw new IllegalArgumentException(
+                "Incorrect chatroom."
+            );
         }
 
         if (!canAccess(client.getUser())) {
@@ -251,7 +287,7 @@ public class Chatroom {
             }
 
             closed = true;
-            threadManager.shutdownNow();
+            threadManager.shutdown();
         }
 
         for (ClientHandler client : connectedClients) {
