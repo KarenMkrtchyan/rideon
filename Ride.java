@@ -53,13 +53,18 @@ public class Ride {
         return createRide(creator, pickup, destination, departureTime, passengerLimit, null);
     }
 
-    /** Same as above, with an estimated ride time (may be null). */
+    /**
+     * Same as above, with an estimated ride time (may be null).
+     * Also records the new ride on the creator's User profile (User.addRide).
+     */
     public static Ride createRide(User creator, Coordinate pickup, Coordinate destination,
                                   LocalDateTime departureTime, int passengerLimit,
                                   Duration estimatedRideTime) {
         validate(creator, pickup, destination, departureTime, passengerLimit, estimatedRideTime);
-        return new Ride(UUID.randomUUID().toString(), creator, pickup, destination,
-                        departureTime, passengerLimit, estimatedRideTime);
+        Ride ride = new Ride(UUID.randomUUID().toString(), creator, pickup, destination,
+                             departureTime, passengerLimit, estimatedRideTime);
+        creator.addRide(ride);
+        return ride;
     }
 
     private Ride(String rideId, User creator, Coordinate pickup, Coordinate destination,
@@ -215,6 +220,7 @@ public class Ride {
      * Does not check who is asking, so use cancelRide(User) when a student pressed Cancel.
      * Returns the riders who should be notified (everyone except the creator), plus the
      * students with pending requests, so the notifications layer can message them.
+     * Also removes the ride from every member's User profile (User.removeRide).
      * Returns an empty list if the ride was already cancelled.
      */
     public synchronized List<User> cancelRide() {
@@ -229,6 +235,9 @@ public class Ride {
         }
         status = STATUS_CANCELLED;
         pendingRequests.clear();
+        for (User member : riders) {
+            member.removeRide(this);
+        }
         return toNotify;
     }
 
@@ -263,6 +272,8 @@ public class Ride {
 
     /**
      * Removes a rider from this ride only. The creator cannot leave, only cancel.
+     * Also removes the ride from the user's User profile (User.removeRide), so they can
+     * request to join it again later.
      * Saving the change to the database and closing the user's chat connection are done
      * by the caller (canAccessChat returns false for them as soon as this returns).
      */
@@ -273,6 +284,7 @@ public class Ride {
         if (!riders.remove(user)) {
             throw new IllegalStateException("User is not in this ride.");
         }
+        user.removeRide(this);
         if (!STATUS_CANCELLED.equals(status)) {
             seatsAvail++;
             if (STATUS_FULL.equals(status)) {
