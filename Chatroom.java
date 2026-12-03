@@ -155,18 +155,15 @@ public class Chatroom {
     }
 
     public boolean canAccess(User user) {
-        if (closed || user == null) {
-            return false;
-        }
+    if (closed || user == null) {
+        return false;
+    }
 
-        // TODO: Unify Supabase token authentication
-        // with User's session-based login state.
+    if (!user.isLoggedIn()) {
+        return false;
+    }
 
-        if (!user.isLoggedIn()) {
-            return false;
-        }
-
-        return ride.canAccessChat(user);
+    return ride.canAccessChat(user);
     }
 
     public synchronized void addClient(ClientHandler client) {
