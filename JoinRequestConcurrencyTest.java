@@ -219,4 +219,26 @@ public class JoinRequestConcurrencyTest {
         int memberships = (ride.isMember(student) ? 1 : 0) + (other.isMember(student) ? 1 : 0);
         assertEquals(1, memberships, "student joined " + memberships + " carpools");
     }
+
+    /**
+     * Accepting a student while the same student withdraws, requests another ride
+     * and the creator cancels must never deadlock (race() fails if it hangs).
+     */
+    @RepeatedTest(20)
+    void acceptRacingOtherActionsNeverDeadlocks() throws Exception {
+        User otherCreator = TestSupport.loggedInUser("otherCreator");
+        Ride other = TestSupport.ride(otherCreator, 4);
+        Ride third = TestSupport.ride(TestSupport.loggedInUser("thirdCreator"), 4);
+        JoinRequest here = ride.requestToJoin(student);
+        JoinRequest there = other.requestToJoin(student);
+
+        race(() -> here.acceptRequest(creator),
+             () -> there.acceptRequest(otherCreator),
+             () -> there.withdraw(student),
+             () -> third.requestToJoin(student),
+             () -> ride.cancelRide());
+
+        int memberships = (ride.isMember(student) ? 1 : 0) + (other.isMember(student) ? 1 : 0);
+        assertTrue(memberships <= 1, "student joined " + memberships + " carpools");
+    }
 }

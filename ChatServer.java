@@ -190,6 +190,9 @@ public class ChatServer {
             if (user == null) {
                 return reject(conn, "Not logged in.");
             }
+            // The token was just verified with Supabase, so this student is logged in
+            // even if the User was freshly loaded from the database (logged out by default).
+            user.startVerifiedSession();
             return join(conn, socket, user, field(auth, "rideId"));
         } catch (IOException | RuntimeException e) {
             closeQuietly(socket);   // timeout, bad request, or malformed JSON

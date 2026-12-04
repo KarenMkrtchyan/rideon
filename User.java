@@ -70,6 +70,8 @@ public class User implements Serializable {
     // ---------- Identity & credentials ----------
     private final String userID;
     private final String username;
+    private static final String SCHOOL_EMAIL_DOMAIN = "@usc.edu";
+
     private final String email;
     // transient: never included when a User is sent over a socket (e.g. as a Message sender)
     // or turned into JSON by Gson.
@@ -247,6 +249,15 @@ public class User implements Serializable {
 
         recordFailedAttempt();
         return false;
+    }
+
+    /**
+     * Starts a session for a user whose identity was already proven elsewhere,
+     * e.g. ChatServer after Supabase verified their access token. Package-private
+     * so only server code in this project can call it.
+     */
+    synchronized void startVerifiedSession() {
+        this.isLoggedIn = true;
     }
 
     /**
@@ -502,6 +513,10 @@ public class User implements Serializable {
     private static void validateEmail(String email) {
         if (email == null || !email.trim().matches("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$")) {
             throw new IllegalArgumentException("A valid email is required.");
+        }
+        // Requirements: only verified USC students can sign up.
+        if (!email.trim().toLowerCase().endsWith(SCHOOL_EMAIL_DOMAIN)) {
+            throw new IllegalArgumentException("Please use your " + SCHOOL_EMAIL_DOMAIN + " school email.");
         }
     }
 
