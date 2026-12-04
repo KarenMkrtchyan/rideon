@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api/mockApi';
 import { pinPlace } from '../api/places';
+import { reverseGeocode } from '../api/geocode';
 import { seatsAvailable, type Place, type Ride, type RideFilters } from '../api/types';
 import { SeatDots } from '../components/Avatar';
 import { CalendarIcon, ChevronIcon, ClockIcon, FlagIcon, PinIcon, PlusIcon, SearchIcon } from '../components/Icons';
@@ -50,10 +51,13 @@ export function MapPage() {
   };
 
   const onMapClick = (lat: number, lng: number) => {
-    if (armed === 'pickup') setPickup(pinPlace(lat, lng));
-    else if (armed === 'destination') setDestination(pinPlace(lat, lng));
-    else return;
+    if (!armed) return;
+    const set = armed === 'pickup' ? setPickup : setDestination;
+    const pin = pinPlace(lat, lng);
+    set(pin);
     setArmed(null);
+    // Swap the coordinates for a street address once OpenStreetMap answers.
+    reverseGeocode(lat, lng).then((name) => name && set((cur) => (cur === pin ? { ...pin, name } : cur)));
   };
 
   const filtering = !!(applied.pickup || applied.destination || applied.date || applied.earliestTime);

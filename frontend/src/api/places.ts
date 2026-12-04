@@ -1,6 +1,6 @@
 import type { Place } from './types';
 
-/** Stand-in for geocoding until the Google Maps key is wired up. */
+/** Popular campus spots, shown first in address suggestions (before OpenStreetMap results). */
 export const PLACES: Place[] = [
   { name: 'USC Village', lat: 34.0256, lng: -118.2853 },
   { name: 'USC Campus (Tommy Trojan)', lat: 34.0205, lng: -118.2856 },

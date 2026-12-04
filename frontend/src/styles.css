@@ -304,3 +304,13 @@ input:focus { border-color: var(--cardinal); box-shadow: 0 0 0 3px rgba(153, 0, 
   .stat-icon { display: none; }
   .dropdown.notes { width: min(340px, 92vw); right: -40px; }
 }
+
+/* ---------- address suggestions ---------- */
+.place-field { position: relative; }
+.suggestions { position: absolute; top: 100%; left: 0; right: 0; margin: 4px 0 0; padding: 6px; list-style: none; background: white; border: 1px solid var(--line, #e7e1dc); border-radius: 12px; box-shadow: var(--shadow); z-index: 4000; max-height: 300px; overflow: auto; }
+.suggestions li { display: flex; align-items: center; gap: 8px; padding: 9px 10px; border-radius: 8px; font-size: 14px; cursor: pointer; }
+.suggestions li svg { color: var(--cardinal); flex: none; }
+.suggestions li span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.suggestions li.active { background: #fbf1f1; }
+.suggestions li.hint { cursor: default; color: var(--muted); font-size: 12.5px; }
+.suggestions li.attribution { font-size: 11px; padding-top: 4px; }
