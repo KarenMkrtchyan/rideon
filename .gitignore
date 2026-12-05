@@ -15,3 +15,5 @@
 # Mac / Windows junk
 .DS_Store
 Thumbs.db
+
+.smarttomcat/
