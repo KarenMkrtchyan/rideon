@@ -1,5 +1,6 @@
 import java.io.Serializable;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Represents one student's request to join a carpool ride and manages the
@@ -8,11 +9,14 @@ import java.util.UUID;
  * State machine:
  *   PENDING -> ACCEPTED  (carpool creator only, when ride is open, upcoming, and has seats)
  *   PENDING -> DECLINED  (carpool creator only, or automatically if the ride is cancelled)
- *   PENDING -> WITHDRAWN (requesting student only)
+ *   PENDING -> WITHDRAWN (requesting student, or automatically when the student is
+ *                         accepted into another carpool)
  *
  * Thread safety: state transitions synchronize on the associated Ride first
  * (then on this JoinRequest) so concurrent acceptances for the same Ride
- * cannot oversell the last available seat.
+ * cannot oversell the last available seat. Accepts for the same student
+ * are also serialized (per-student lock), so a student can't be accepted into
+ * two carpools at the same time.
  */
 public class JoinRequest implements Serializable {
 
@@ -30,6 +34,13 @@ public class JoinRequest implements Serializable {
     private final Ride ride;
     private final User requester;
     private final long createdAtTimestamp;
+
+    // One lock per student (by user ID, so separately loaded User objects share it)
+    private static final ConcurrentHashMap<String, Object> ACCEPT_LOCKS = new ConcurrentHashMap<>();
+
+    private static Object acceptLockFor(User user) {
+        return ACCEPT_LOCKS.computeIfAbsent(user.getUserID(), id -> new Object());
+    }
 
     // ---------- State ----------
     private Status status;
@@ -135,28 +146,43 @@ public class JoinRequest implements Serializable {
             throw new IllegalArgumentException("Acting user cannot be null.");
         }
 
-        synchronized (this.ride) {
-            synchronized (this) {
-                actingUser.requireLoggedIn();
-                requirePending();
-                requireCreator(actingUser, "accept");
+        // Serialize accepts for the same student so two creators can't accept them
+        // at once (white box test 5). This lock is only ever taken here, before any
+        // ride lock, so the existing ride -> request -> user lock order still holds.
+        synchronized (acceptLockFor(this.requester)) {
+            synchronized (this.ride) {
+                synchronized (this) {
+                    actingUser.requireLoggedIn();
+                    requirePending();
+                    requireCreator(actingUser, "accept");
 
-                if (!Ride.STATUS_OPEN.equals(this.ride.getStatus())) {
-                    throw new IllegalStateException("Cannot accept request: carpool is no longer open.");
-                }
-                if (this.ride.isPast()) {
-                    throw new IllegalStateException("Cannot accept request: carpool has already departed.");
-                }
-                if (this.ride.getSeatsAvail() <= 0) {
-                    throw new IllegalStateException("Cannot accept request: carpool has reached full capacity.");
-                }
+                    if (!Ride.STATUS_OPEN.equals(this.ride.getStatus())) {
+                        throw new IllegalStateException("Cannot accept request: carpool is no longer open.");
+                    }
+                    if (this.ride.isPast()) {
+                        throw new IllegalStateException("Cannot accept request: carpool has already departed.");
+                    }
+                    if (this.ride.getSeatsAvail() <= 0) {
+                        throw new IllegalStateException("Cannot accept request: carpool has reached full capacity.");
+                    }
 
-                if (!this.ride.addRider(this.requester)) {
-                    throw new IllegalStateException("Cannot accept request: unable to add rider to carpool.");
-                }
+                    if (!this.ride.addRider(this.requester)) {
+                        throw new IllegalStateException("Cannot accept request: unable to add rider to carpool.");
+                    }
 
-                this.status = Status.ACCEPTED;
-                this.requester.addRide(this.ride);
+                    this.status = Status.ACCEPTED;
+                    this.ride.removePendingRequest(this);
+                    this.requester.addRide(this.ride);
+                }
+            }
+
+            // Requirements: once approved for one carpool, the student's other
+            // requests are withdrawn. Done after releasing this ride's lock so we
+            // never hold two ride locks at once.
+            for (JoinRequest other : this.requester.getJoinRequests()) {
+                if (other != this) {
+                    other.withdrawAutomatically();
+                }
             }
         }
     }
@@ -211,6 +237,22 @@ public class JoinRequest implements Serializable {
 
                 this.status = Status.WITHDRAWN;
                 this.ride.removePendingRequest(this);
+                this.requester.removeJoinRequest(this);
+            }
+        }
+    }
+
+    /** Withdraws this request because the student was accepted into another carpool. */
+    private void withdrawAutomatically() {
+        synchronized (this.ride) {
+            synchronized (this) {
+                syncStatusWithRide();
+                if (this.status != Status.PENDING) {
+                    return;
+                }
+                this.status = Status.WITHDRAWN;
+                this.ride.removePendingRequest(this);
+                this.requester.removeJoinRequest(this);
             }
         }
     }
