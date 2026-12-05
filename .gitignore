@@ -1,10 +1,16 @@
-lib/
-build/
+/lib/
+/build/
 
 # IntelliJ: settings and build output (workspace.xml can hold your DB password)
 .idea/
-out/
+/out/
 *.iml
+
+# Eclipse: project settings and build output
+.project
+.classpath
+.settings/
+/bin/
 
 # Mac / Windows junk
 .DS_Store
