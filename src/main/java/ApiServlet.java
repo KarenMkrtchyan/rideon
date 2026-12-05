@@ -11,7 +11,12 @@ import jakarta.servlet.http.HttpServletResponse;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.PrintWriter;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -23,11 +28,13 @@ import java.time.format.DateTimeParseException;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.TimeZone;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 
@@ -65,8 +72,10 @@ import java.util.concurrent.CopyOnWriteArrayList;
  * Errors: {"error": "..."} with 400 bad input, 401 not logged in, 403 not allowed,
  * 404 unknown, 409 not possible right now (full, already requested, ...), 500 server problem.
  *
- * Storage: users and chat messages are in Supabase. Rides, requests, and notifications are
- * kept in memory here for now, so they reset when Tomcat restarts.
+ * Storage: everything is saved in Supabase. Users (User) and chat messages (Message) save
+ * themselves; this class saves carpools, members, join requests, and notifications
+ * (sql/carpools_tables.sql) right after each change, and loads them all back in init(), so
+ * nothing is lost when Tomcat restarts. While running it works from the copies in memory.
  *
  * Environment variables (besides the SUPABASE_* ones User and Message use):
  *   APP_TIME_ZONE   default America/Los_Angeles (departure times are campus time)
@@ -101,6 +110,10 @@ public class ApiServlet extends HttpServlet {
     private transient ChatServer chatServer;
     private String allowedOrigin = "*";
 
+    // True once init() has run with SUPABASE_DB_URL set. The tests build the servlet without
+    // init(), so they work in memory only.
+    private transient boolean saveToDatabase = false;
+
     // =====================================================================
     // Tomcat lifecycle
     // =====================================================================
@@ -117,6 +130,19 @@ public class ApiServlet extends HttpServlet {
         String origin = System.getenv("ALLOWED_ORIGIN");
         if (origin != null && !origin.isBlank()) {
             allowedOrigin = origin.trim();
+        }
+
+        String dbUrl = System.getenv("SUPABASE_DB_URL");
+        if (dbUrl != null && !dbUrl.isBlank()) {
+            saveToDatabase = true;
+            try {
+                loadFromDatabase();
+            } catch (SQLException e) {
+                logLine("RideOn: could not load carpools from the database (did you run sql/carpools_tables.sql?): "
+                        + e.getMessage());
+            }
+        } else {
+            logLine("RideOn: SUPABASE_DB_URL is not set, so carpools are kept in memory only.");
         }
 
         int chatPort = ChatServer.DEFAULT_PORT;
@@ -264,6 +290,7 @@ public class ApiServlet extends HttpServlet {
                     cleanName(optionalString(pickup, "name"), "Pickup"),
                     cleanName(optionalString(destination, "name"), "Destination")});
             rides.put(ride.getRideId(), ride);
+            saveRide(ride);
             send(response, 201, rideJson(ride, me));
             return;
         }
@@ -272,19 +299,23 @@ public class ApiServlet extends HttpServlet {
             return;
         }
         if (p.length == 2 && p[0].equals("rides") && method.equals("PUT")) {
-            editRide(me, requireRide(p[1]), readJson(request));
-            send(response, 200, rideJson(requireRide(p[1]), me));
+            Ride ride = requireRide(p[1]);
+            editRide(me, ride, readJson(request));
+            saveRide(ride);
+            send(response, 200, rideJson(ride, me));
             return;
         }
         if (p.length == 3 && p[0].equals("rides") && method.equals("POST")) {
             Ride ride = requireRide(p[1]);
             if (p[2].equals("cancel")) {
                 cancelRide(me, ride);
+                saveRide(ride);
                 sendNoContent(response);
                 return;
             }
             if (p[2].equals("leave")) {
                 leaveRide(me, ride);
+                saveRide(ride);
                 sendNoContent(response);
                 return;
             }
@@ -292,6 +323,7 @@ public class ApiServlet extends HttpServlet {
                 me.requireLoggedIn();
                 JoinRequest joinRequest = ride.requestToJoin(me);
                 requests.put(joinRequest.getRequestId(), joinRequest);
+                saveRide(ride);
                 notifyUser(ride.getCreator(), fullName(me) + " asked to join " + label(ride) + ".");
                 send(response, 201, requestJson(joinRequest));
                 return;
@@ -305,6 +337,8 @@ public class ApiServlet extends HttpServlet {
             Ride ride = joinRequest.getRide();
             if (p[2].equals("accept")) {
                 joinRequest.acceptRequest(me);          // also withdraws the student's other requests
+                saveRide(ride);
+                saveRequestsOf(joinRequest.getRequester());
                 notifyUser(joinRequest.getRequester(), "You're in! " + fullName(me) + " accepted you into "
                         + label(ride) + ".");
                 sendNoContent(response);
@@ -312,12 +346,14 @@ public class ApiServlet extends HttpServlet {
             }
             if (p[2].equals("decline")) {
                 joinRequest.declineRequest(me);
+                saveRide(ride);
                 notifyUser(joinRequest.getRequester(), "Your request to join " + label(ride) + " was declined.");
                 sendNoContent(response);
                 return;
             }
             if (p[2].equals("withdraw")) {
                 joinRequest.withdraw(me);
+                saveRide(ride);
                 sendNoContent(response);
                 return;
             }
@@ -340,6 +376,7 @@ public class ApiServlet extends HttpServlet {
             for (JsonObject n : notificationsFor(me.getUserID())) {
                 n.addProperty("read", true);
             }
+            saveNotificationsRead(me.getUserID());
             sendNoContent(response);
             return;
         }
@@ -488,7 +525,7 @@ public class ApiServlet extends HttpServlet {
     }
 
     /** Ride.editRide keeps the passenger limit fixed, so a different limit is rejected. */
-    private void editRide(User me, Ride ride, JsonObject in) {
+    private void editRide(User me, Ride ride, JsonObject in) throws SQLException {
         JsonObject pickup = requireObject(in, "pickup");
         JsonObject destination = requireObject(in, "destination");
         if (in.has("passengerLimit") && !in.get("passengerLimit").isJsonNull()
@@ -507,7 +544,7 @@ public class ApiServlet extends HttpServlet {
     }
 
     /** Creator cancels: members and pending requesters are notified, and the chat closes. */
-    private void cancelRide(User me, Ride ride) {
+    private void cancelRide(User me, Ride ride) throws SQLException {
         me.requireLoggedIn();
         List<User> members = ride.getRiders();
         for (User u : ride.cancelRide(me)) {
@@ -523,7 +560,7 @@ public class ApiServlet extends HttpServlet {
     }
 
     /** A rider leaves: the seat reopens, the creator is notified, their chat connection closes. */
-    private void leaveRide(User me, Ride ride) {
+    private void leaveRide(User me, Ride ride) throws SQLException {
         me.requireLoggedIn();
         ride.leaveRide(me);
         notifyUser(ride.getCreator(), fullName(me) + " left " + label(ride) + ".");
@@ -576,17 +613,284 @@ public class ApiServlet extends HttpServlet {
     }
 
     // =====================================================================
+    // Saving and loading (Supabase tables from sql/carpools_tables.sql)
+    // =====================================================================
+
+    private static Connection openDatabase() throws SQLException {
+        String url = System.getenv("SUPABASE_DB_URL");
+        if (url == null || url.isBlank()) {
+            throw new SQLException("Environment variable SUPABASE_DB_URL is not set.");
+        }
+        if (url.startsWith("jdbc:postgresql:")) {
+            try {
+                Class.forName("org.postgresql.Driver");    // see User.getConnection()
+            } catch (ClassNotFoundException e) {
+                throw new SQLException("postgresql-42.7.15.jar is missing from the classpath.", e);
+            }
+        }
+        return DriverManager.getConnection(url, System.getenv("SUPABASE_DB_USER"), System.getenv("SUPABASE_DB_PASSWORD"));
+    }
+
+    /**
+     * Saves a carpool as it is now: its row, its members, and every join request for it.
+     * All in one transaction, so the tables never disagree with each other.
+     */
+    private void saveRide(Ride ride) throws SQLException {
+        if (!saveToDatabase) {
+            return;
+        }
+        String[] names = namesFor(ride);
+        List<User> riders = ride.getRiders();
+        try (Connection conn = openDatabase()) {
+            conn.setAutoCommit(false);
+            try {
+                try (PreparedStatement stmt = conn.prepareStatement(
+                        "insert into carpools (ride_id, creator_id, pickup_name, pickup_lat, pickup_lng, "
+                                + "destination_name, destination_lat, destination_lng, departure_time, estimated_minutes, "
+                                + "capacity, seats_available, status) "
+                                + "values (?::uuid, ?::uuid, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                                + "on conflict (ride_id) do update set pickup_name = excluded.pickup_name, "
+                                + "pickup_lat = excluded.pickup_lat, pickup_lng = excluded.pickup_lng, "
+                                + "destination_name = excluded.destination_name, destination_lat = excluded.destination_lat, "
+                                + "destination_lng = excluded.destination_lng, departure_time = excluded.departure_time, "
+                                + "seats_available = excluded.seats_available, status = excluded.status")) {
+                    stmt.setString(1, ride.getRideId());
+                    stmt.setString(2, ride.getCreator().getUserID());
+                    stmt.setString(3, names[0]);
+                    stmt.setDouble(4, ride.getPickup().latitude);
+                    stmt.setDouble(5, ride.getPickup().longitude);
+                    stmt.setString(6, names[1]);
+                    stmt.setDouble(7, ride.getDestination().latitude);
+                    stmt.setDouble(8, ride.getDestination().longitude);
+                    stmt.setObject(9, ride.getDepartureTime().atZone(ZoneId.systemDefault()).toOffsetDateTime());
+                    if (ride.getEstimatedRideTime() == null) {
+                        stmt.setNull(10, java.sql.Types.INTEGER);
+                    } else {
+                        stmt.setInt(10, (int) ride.getEstimatedRideTime().toMinutes());
+                    }
+                    stmt.setInt(11, ride.getPassengerLimit());
+                    stmt.setInt(12, ride.getSeatsAvail());
+                    stmt.setString(13, ride.getStatus());
+                    stmt.executeUpdate();
+                }
+
+                // Members: remove anyone who left, add anyone new (keeping the others' join times).
+                UUID[] memberIds = new UUID[riders.size()];
+                for (int i = 0; i < riders.size(); i++) {
+                    memberIds[i] = UUID.fromString(riders.get(i).getUserID());
+                }
+                try (PreparedStatement stmt = conn.prepareStatement(
+                        "delete from carpool_members where ride_id = ?::uuid and user_id <> all (?)")) {
+                    stmt.setString(1, ride.getRideId());
+                    stmt.setArray(2, conn.createArrayOf("uuid", memberIds));
+                    stmt.executeUpdate();
+                }
+                try (PreparedStatement stmt = conn.prepareStatement(
+                        "insert into carpool_members (ride_id, user_id, role, joined_at) "
+                                + "values (?::uuid, ?::uuid, ?, clock_timestamp()) on conflict (ride_id, user_id) do nothing")) {
+                    for (User rider : riders) {
+                        stmt.setString(1, ride.getRideId());
+                        stmt.setString(2, rider.getUserID());
+                        if (rider.equals(ride.getCreator())) {
+                            stmt.setString(3, "creator");
+                        } else {
+                            stmt.setString(3, "rider");
+                        }
+                        stmt.executeUpdate();
+                    }
+                }
+
+                for (JoinRequest r : requests.values()) {
+                    if (r.getRide() == ride) {
+                        saveRequest(conn, r);
+                    }
+                }
+                conn.commit();
+            } catch (SQLException e) {
+                conn.rollback();
+                throw e;
+            }
+        }
+    }
+
+    /** After an accept: the student's other requests were withdrawn, on other carpools too. */
+    private void saveRequestsOf(User student) throws SQLException {
+        if (!saveToDatabase) {
+            return;
+        }
+        try (Connection conn = openDatabase()) {
+            for (JoinRequest r : requests.values()) {
+                if (r.getRequester().equals(student)) {
+                    saveRequest(conn, r);
+                }
+            }
+        }
+    }
+
+    private static void saveRequest(Connection conn, JoinRequest r) throws SQLException {
+        try (PreparedStatement stmt = conn.prepareStatement(
+                "insert into join_requests (request_id, ride_id, requester_id, status, created_at) "
+                        + "values (?::uuid, ?::uuid, ?::uuid, ?, ?) "
+                        + "on conflict (request_id) do update set status = excluded.status")) {
+            stmt.setString(1, r.getRequestId());
+            stmt.setString(2, r.getRide().getRideId());
+            stmt.setString(3, r.getRequester().getUserID());
+            stmt.setString(4, r.getStatus().name().toLowerCase(Locale.ROOT));
+            stmt.setObject(5, OffsetDateTime.ofInstant(Instant.ofEpochMilli(r.getCreatedAtTimestamp()), ZoneId.systemDefault()));
+            stmt.executeUpdate();
+        }
+    }
+
+    private void saveNotification(JsonObject n) throws SQLException {
+        if (!saveToDatabase) {
+            return;
+        }
+        try (Connection conn = openDatabase();
+             PreparedStatement stmt = conn.prepareStatement(
+                     "insert into notifications (notification_id, user_id, text, created_at, is_read) "
+                             + "values (?::uuid, ?::uuid, ?, ?, ?)")) {
+            stmt.setString(1, n.get("id").getAsString());
+            stmt.setString(2, n.get("userId").getAsString());
+            stmt.setString(3, n.get("text").getAsString());
+            stmt.setObject(4, OffsetDateTime.ofInstant(Instant.parse(n.get("createdAt").getAsString()), ZoneId.systemDefault()));
+            stmt.setBoolean(5, n.get("read").getAsBoolean());
+            stmt.executeUpdate();
+        }
+    }
+
+    private void saveNotificationsRead(String userId) throws SQLException {
+        if (!saveToDatabase) {
+            return;
+        }
+        try (Connection conn = openDatabase();
+             PreparedStatement stmt = conn.prepareStatement(
+                     "update notifications set is_read = true where user_id = ?::uuid and is_read = false")) {
+            stmt.setString(1, userId);
+            stmt.executeUpdate();
+        }
+    }
+
+    /** Called once by init(): rebuilds every carpool that isn't cancelled, its pending requests, and notifications. */
+    private void loadFromDatabase() throws SQLException {
+        int rideCount = 0;
+        int requestCount = 0;
+        int noteCount = 0;
+        try (Connection conn = openDatabase()) {
+            // Members of every carpool, creator first, then in the order they joined.
+            Map<String, List<String>> membersByRide = new HashMap<>();
+            try (PreparedStatement stmt = conn.prepareStatement(
+                    "select m.ride_id, m.user_id from carpool_members m join carpools c on c.ride_id = m.ride_id "
+                            + "where c.status <> 'cancelled' order by m.ride_id, (m.role = 'creator') desc, m.joined_at");
+                 ResultSet rs = stmt.executeQuery()) {
+                while (rs.next()) {
+                    membersByRide.computeIfAbsent(rs.getString("ride_id"), k -> new ArrayList<>()).add(rs.getString("user_id"));
+                }
+            }
+
+            try (PreparedStatement stmt = conn.prepareStatement(
+                    "select * from carpools where status <> 'cancelled' order by departure_time");
+                 ResultSet rs = stmt.executeQuery()) {
+                while (rs.next()) {
+                    String rideId = rs.getString("ride_id");
+                    try {
+                        List<User> riders = new ArrayList<>();
+                        for (String userId : membersByRide.getOrDefault(rideId, new ArrayList<>())) {
+                            User rider = loadUser(userId);
+                            if (rider != null) {
+                                riders.add(rider);
+                            }
+                        }
+                        Duration estimate = null;
+                        int minutes = rs.getInt("estimated_minutes");
+                        if (!rs.wasNull()) {
+                            estimate = Duration.ofMinutes(minutes);
+                        }
+                        LocalDateTime departure = rs.getObject("departure_time", OffsetDateTime.class)
+                                .atZoneSameInstant(ZoneId.systemDefault()).toLocalDateTime();
+                        Ride ride = Ride.fromDatabase(rideId, loadUser(rs.getString("creator_id")),
+                                new Coordinate(rs.getDouble("pickup_lat"), rs.getDouble("pickup_lng")),
+                                new Coordinate(rs.getDouble("destination_lat"), rs.getDouble("destination_lng")),
+                                departure, rs.getInt("capacity"), estimate, rs.getInt("seats_available"),
+                                rs.getString("status"), riders);
+                        for (User rider : riders) {
+                            rider.addRide(ride);
+                        }
+                        rides.put(rideId, ride);
+                        placeNames.put(rideId, new String[] {rs.getString("pickup_name"), rs.getString("destination_name")});
+                        rideCount++;
+                    } catch (RuntimeException e) {
+                        logLine("RideOn: skipped saved carpool " + rideId + ": " + e.getMessage());
+                    }
+                }
+            }
+
+            try (PreparedStatement stmt = conn.prepareStatement(
+                    "select * from join_requests where status = 'pending' order by created_at");
+                 ResultSet rs = stmt.executeQuery()) {
+                while (rs.next()) {
+                    Ride ride = rides.get(rs.getString("ride_id"));
+                    User requester = loadUser(rs.getString("requester_id"));
+                    if (ride == null || requester == null) {
+                        continue;
+                    }
+                    try {
+                        JoinRequest r = new JoinRequest(rs.getString("request_id"), ride, requester,
+                                JoinRequest.Status.PENDING, rs.getObject("created_at", OffsetDateTime.class).toInstant().toEpochMilli());
+                        ride.restorePendingRequest(r);
+                        requester.addJoinRequest(r);
+                        requests.put(r.getRequestId(), r);
+                        requestCount++;
+                    } catch (RuntimeException e) {
+                        logLine("RideOn: skipped saved request " + rs.getString("request_id") + ": " + e.getMessage());
+                    }
+                }
+            }
+
+            try (PreparedStatement stmt = conn.prepareStatement(
+                    "select * from notifications order by created_at");
+                 ResultSet rs = stmt.executeQuery()) {
+                while (rs.next()) {
+                    JsonObject n = new JsonObject();
+                    n.addProperty("id", rs.getString("notification_id"));
+                    n.addProperty("userId", rs.getString("user_id"));
+                    n.addProperty("text", rs.getString("text"));
+                    n.addProperty("createdAt", rs.getObject("created_at", OffsetDateTime.class).toInstant().toString());
+                    n.addProperty("read", rs.getBoolean("is_read"));
+                    notificationsFor(rs.getString("user_id")).add(n);
+                    noteCount++;
+                }
+            }
+        }
+        logLine("RideOn: loaded " + rideCount + " carpools, " + requestCount + " pending requests, and "
+                + noteCount + " notifications from the database.");
+    }
+
+    /** The one shared User object for this id (loading it from the users table the first time). */
+    private User loadUser(String userId) throws SQLException {
+        User known = users.get(userId);
+        if (known != null) {
+            return known;
+        }
+        User loaded = User.findByID(userId);
+        if (loaded == null) {
+            return null;
+        }
+        return users.computeIfAbsent(userId, id -> loaded);
+    }
+
+    // =====================================================================
     // Notifications (stored as the JSON the frontend gets)
     // =====================================================================
 
-    private void notifyUser(User recipient, String text) {
+    private void notifyUser(User recipient, String text) throws SQLException {
         JsonObject n = new JsonObject();
-        n.addProperty("id", java.util.UUID.randomUUID().toString());
+        n.addProperty("id", UUID.randomUUID().toString());
         n.addProperty("userId", recipient.getUserID());
         n.addProperty("text", text);
         n.addProperty("createdAt", Instant.now().toString());
         n.addProperty("read", false);
         notificationsFor(recipient.getUserID()).add(n);
+        saveNotification(n);
     }
 
     private List<JsonObject> notificationsFor(String userId) {
