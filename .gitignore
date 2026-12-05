@@ -1,1 +1,11 @@
 lib/
+build/
+
+# IntelliJ: settings and build output (workspace.xml can hold your DB password)
+.idea/
+out/
+*.iml
+
+# Mac / Windows junk
+.DS_Store
+Thumbs.db

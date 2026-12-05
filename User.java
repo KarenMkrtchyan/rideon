@@ -394,6 +394,14 @@ public class User implements Serializable {
         }
     }
 
+    /**
+     * Marks this user as logged in after their access token was checked elsewhere
+     * (ApiServlet does this on every API request). Package-private: server code only.
+     */
+    synchronized void startVerifiedSession() {
+        this.isLoggedIn = true;
+    }
+
     /** The Supabase access token to hand to the frontend after login; null when logged out. */
     public synchronized String getAccessToken() {
         return this.accessToken;
