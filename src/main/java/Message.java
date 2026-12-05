@@ -164,6 +164,16 @@ public final class Message implements Comparable<Message> {
         if (url == null || url.isBlank()) {
             throw new SQLException("Environment variable " + DB_URL_ENV + " is not set.");
         }
+        if (url.startsWith("jdbc:postgresql:")) {
+            // Inside Tomcat, Java's DriverManager starts before the app's jars are loaded, so it
+            // doesn't find the PostgreSQL driver by itself ("No suitable driver found").
+            // Loading the class registers it.
+            try {
+                Class.forName("org.postgresql.Driver");
+            } catch (ClassNotFoundException e) {
+                throw new SQLException("postgresql-42.7.15.jar is missing from the classpath.", e);
+            }
+        }
         return DriverManager.getConnection(url, System.getenv(DB_USER_ENV), System.getenv(DB_PASSWORD_ENV));
     }
 

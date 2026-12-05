@@ -1,5 +1,5 @@
 import { useEffect, useReducer } from 'react';
-import { api } from './api/mockApi';
+import { api } from './api/client';
 
 /** Re-renders the component whenever the data changes; returns a version number for effect deps. */
 export function useStore(): number {

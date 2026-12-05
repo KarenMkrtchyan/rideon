@@ -1,5 +1,5 @@
 import type { Ride } from './api/types';
-import { api } from './api/mockApi';
+import { api } from './api/client';
 
 export function dayLabel(iso: string) {
   const d = new Date(iso);

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { openChat, type ChatConnection } from '../api/chat';
-import { api } from '../api/mockApi';
+import { api } from '../api/client';
 import type { ChatMessage, Ride } from '../api/types';
 import { routeLabel, timeLabel, whenLabel } from '../format';
 import { Avatar } from './Avatar';

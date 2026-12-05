@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import { Navigate, Route, Routes } from 'react-router-dom';
-import { api } from './api/mockApi';
+import { api } from './api/client';
 import { NavBar } from './components/NavBar';
 import { LoginPage } from './pages/LoginPage';
 import { MapPage } from './pages/MapPage';

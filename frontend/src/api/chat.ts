@@ -1,11 +1,13 @@
 /**
- * Chat transport. With VITE_CHAT_URL unset the chat runs on the mock API. With it set,
- * it speaks the Java ChatServer/ClientHandler protocol:
+ * Chat transport. In demo mode (no VITE_API_URL) the chat runs on the mock API. With the real
+ * backend it connects to the Java ChatServer at VITE_CHAT_URL (default ws://<this host>:8081)
+ * and speaks the ChatServer/ClientHandler protocol:
  *   -> {"type":"auth","token":"<Supabase access token>","rideId":"..."}
  *   <- {"type":"ok"} then {"type":"history","messages":[...]}, then {"type":"message",...}
  *   -> {"type":"message","text":"..."}
  */
-import { api } from './mockApi';
+import { api, DEMO_MODE } from './client';
+import { api as mockApi } from './mockApi';
 import type { ChatMessage } from './types';
 
 export interface ChatHandlers {
@@ -19,24 +21,33 @@ export interface ChatConnection {
   close: () => void;
 }
 
-const CHAT_URL = import.meta.env.VITE_CHAT_URL as string | undefined;
+function chatUrl(): string {
+  const configured = import.meta.env.VITE_CHAT_URL as string | undefined;
+  if (configured) {
+    return configured;
+  }
+  return `ws://${window.location.hostname}:8081`;   // ChatServer.DEFAULT_PORT
+}
 
 export function openChat(rideId: string, h: ChatHandlers): ChatConnection {
-  return CHAT_URL ? openSocket(rideId, h) : openMock(rideId, h);
+  if (DEMO_MODE) {
+    return openMock(rideId, h);
+  }
+  return openSocket(rideId, h);
 }
 
 function openMock(rideId: string, h: ChatHandlers): ChatConnection {
   let seen = new Set<string>();
   try {
-    const history = api.messages(rideId);
+    const history = mockApi.messages(rideId);
     seen = new Set(history.map((m) => m.id));
     h.onHistory(history);
   } catch (e) {
     h.onError((e as Error).message);
   }
-  const unsubscribe = api.subscribe(() => {
-    if (!api.canChat(rideId)) return;
-    for (const m of api.messages(rideId)) {
+  const unsubscribe = mockApi.subscribe(() => {
+    if (!mockApi.canChat(rideId)) return;
+    for (const m of mockApi.messages(rideId)) {
       if (!seen.has(m.id)) {
         seen.add(m.id);
         h.onMessage(m);
@@ -46,7 +57,7 @@ function openMock(rideId: string, h: ChatHandlers): ChatConnection {
   return {
     send: (text) => {
       try {
-        api.postMessage(rideId, text);
+        mockApi.postMessage(rideId, text);
       } catch (e) {
         h.onError((e as Error).message);
       }
@@ -68,7 +79,7 @@ const fromWire = (w: Wire): ChatMessage => ({
 });
 
 function openSocket(rideId: string, h: ChatHandlers): ChatConnection {
-  const ws = new WebSocket(CHAT_URL!);
+  const ws = new WebSocket(chatUrl());
   ws.onopen = () =>
     ws.send(JSON.stringify({ type: 'auth', token: localStorage.getItem('rideon-supabase-token') ?? '', rideId }));
   ws.onmessage = (event) => {
@@ -77,7 +88,7 @@ function openSocket(rideId: string, h: ChatHandlers): ChatConnection {
     else if (frame.type === 'message') h.onMessage(fromWire(frame as Wire));
     else if (frame.type === 'error') h.onError(frame.reason);
   };
-  ws.onerror = () => h.onError('Chat connection failed.');
+  ws.onerror = () => h.onError("Can't reach the chat server. Is the backend (Tomcat) running?");
   return {
     send: (text) => {
       // The server never echoes our own messages back, so show them right away.
@@ -87,7 +98,7 @@ function openSocket(rideId: string, h: ChatHandlers): ChatConnection {
           id: `local-${Date.now()}`,
           rideId,
           senderId: user.id,
-          senderName: `${user.firstName} ${user.lastName[0]}.`,
+          senderName: user.username, // the ChatServer labels messages with the username too
           text,
           sentAt: new Date().toISOString(),
         });

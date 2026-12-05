@@ -1,4 +1,4 @@
-import { api } from '../api/mockApi';
+import { api } from '../api/client';
 import { seatsAvailable, type Ride } from '../api/types';
 import { displayName, routeLabel, shortPlace, whenLabel } from '../format';
 import { useStore } from '../useStore';

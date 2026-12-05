@@ -67,6 +67,7 @@ public class User implements Serializable {
     private static final String DB_USER_ENV = "SUPABASE_DB_USER";
     private static final String DB_PASSWORD_ENV = "SUPABASE_DB_PASSWORD";
     private static final String UNIQUE_VIOLATION_STATE = "23505";
+    private static final String FOREIGN_KEY_VIOLATION_STATE = "23503";
     private static final Duration HTTP_TIMEOUT = Duration.ofSeconds(10);
 
     private static final String SELECT_COLUMNS =
@@ -184,6 +185,12 @@ public class User implements Serializable {
             stmt.setString(5, trimmedLast);
             stmt.executeUpdate();
         } catch (SQLException e) {
+            // The email already has a Supabase Auth account (e.g. its users row was deleted by hand).
+            // Supabase then answers sign-up with a made-up id that isn't in auth.users, so the
+            // profile row can't point to it.
+            if (FOREIGN_KEY_VIOLATION_STATE.equals(e.getSQLState())) {
+                throw new IllegalArgumentException("Email is already registered.");
+            }
             // Two people registering the same name at the same moment: the database rejects one.
             if (UNIQUE_VIOLATION_STATE.equals(e.getSQLState())) {
                 String message = e.getMessage();
@@ -664,6 +671,16 @@ public class User implements Serializable {
         String url = System.getenv(DB_URL_ENV);
         if (url == null || url.isBlank()) {
             throw new SQLException("Environment variable " + DB_URL_ENV + " is not set.");
+        }
+        if (url.startsWith("jdbc:postgresql:")) {
+            // Inside Tomcat, Java's DriverManager starts before the app's jars are loaded, so it
+            // doesn't find the PostgreSQL driver by itself ("No suitable driver found").
+            // Loading the class registers it.
+            try {
+                Class.forName("org.postgresql.Driver");
+            } catch (ClassNotFoundException e) {
+                throw new SQLException("postgresql-42.7.15.jar is missing from the classpath.", e);
+            }
         }
         return DriverManager.getConnection(url, System.getenv(DB_USER_ENV), System.getenv(DB_PASSWORD_ENV));
     }

@@ -3,8 +3,7 @@ export interface User {
   username: string;
   firstName: string;
   lastName: string;
-  phone: string;
-  email: string;
+  email?: string; // only known for yourself (the backend keeps other students' emails private)
 }
 
 export interface Place {
@@ -24,6 +23,10 @@ export interface Ride {
   passengerLimit: number; // includes the creator
   riderIds: string[]; // creator first
   status: RideStatus;
+  // Sent by the real backend (ApiServlet) only:
+  riders?: User[];      // names for riderIds, same order
+  canRequest?: boolean; // the Request to Join button should show for you
+  myRequestId?: string; // your pending request for this ride, if any
 }
 
 export type RequestStatus = 'pending' | 'accepted' | 'declined' | 'withdrawn';
@@ -34,6 +37,7 @@ export interface JoinRequest {
   requesterId: string;
   status: RequestStatus;
   createdAt: string;
+  requester?: User; // sent by the real backend
 }
 
 export interface ChatMessage {
@@ -65,7 +69,6 @@ export interface SignUpInput {
   password: string;
   firstName: string;
   lastName: string;
-  phone: string;
   email: string;
 }
 

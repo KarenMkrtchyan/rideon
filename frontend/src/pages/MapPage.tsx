@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { api } from '../api/mockApi';
+import { api } from '../api/client';
 import { pinPlace } from '../api/places';
 import { reverseGeocode } from '../api/geocode';
 import { seatsAvailable, type Place, type Ride, type RideFilters } from '../api/types';

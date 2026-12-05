@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { api } from '../api/mockApi';
+import { api } from '../api/client';
 import { seatsAvailable, type Ride } from '../api/types';
 import { Avatar } from '../components/Avatar';
 import { ChatPanel } from '../components/ChatPanel';
@@ -19,7 +19,10 @@ export function MyCarpoolsPage() {
   const run = useAction();
   const me = api.currentUser()!;
   const { created, joined, pending, incoming } = api.myCarpools();
-  const [tab, setTab] = useState<Tab>(created.length ? 'created' : joined.length ? 'joined' : 'pending');
+  // Until the student clicks a tab, show the first one with something in it. With the real
+  // backend the lists arrive a moment after the first render, so this can't be decided once.
+  const [pickedTab, setTab] = useState<Tab | null>(null);
+  const tab: Tab = pickedTab ?? (created.length ? 'created' : joined.length ? 'joined' : 'pending');
   const [chatRideId, setChatRideId] = useState<string | null>(null);
   const [editing, setEditing] = useState<Ride | null>(null);
   const [requestsFor, setRequestsFor] = useState<Ride | null>(null);
@@ -139,13 +142,13 @@ export function MyCarpoolsPage() {
             <p className="muted">{routeLabel(requestsFor)} · {seatsAvailable(api.ride(requestsFor.id) ?? requestsFor)} seats left</p>
             {requestsForRide(requestsFor.id).length === 0 && <p className="muted center pad">No pending requests right now.</p>}
             {requestsForRide(requestsFor.id).map((q) => {
-              const u = api.user(q.requesterId);
+              const u = q.requester ?? api.user(q.requesterId);
               return (
                 <div key={q.id} className="request-row">
                   <Avatar userId={q.requesterId} size={38} />
                   <div className="grow">
                     <strong>{u ? `${u.firstName} ${u.lastName}` : 'Unknown'}</strong>
-                    <small className="muted">{u?.email}</small>
+                    <small className="muted">{u?.email ?? (u ? `@${u.username}` : '')}</small>
                   </div>
                   <button className="btn btn-outline small" onClick={() => run(() => api.declineRequest(q.id), 'Request declined. They were notified.')}>Decline</button>
                   <button className="btn btn-primary small" onClick={() => run(() => api.acceptRequest(q.id), 'Accepted! They can now join the chat.')}>Accept</button>

@@ -31,7 +31,7 @@ interface Db {
   sessionUserId: string | null;
 }
 
-const KEY = 'rideon-db-v1';
+const KEY = 'rideon-db-v2'; // v2: no phone numbers
 const NEARBY_KM = 3;
 
 const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
@@ -50,7 +50,6 @@ function seed(): Db {
     username,
     firstName,
     lastName,
-    phone: '213-555-0100',
     email: `${username}@usc.edu`,
     password: 'fighton123',
     verified: true,
@@ -194,8 +193,10 @@ export const api = {
     return a ? publicUser(a) : null;
   },
 
-  async login(username: string, password: string): Promise<User> {
-    const a = db.accounts.find((x) => x.username.toLowerCase() === username.trim().toLowerCase());
+  /** Accepts the school email (like the real backend) or the username. */
+  async login(email: string, password: string): Promise<User> {
+    const typed = email.trim().toLowerCase();
+    const a = db.accounts.find((x) => x.email === typed || x.username.toLowerCase() === typed);
     if (!a || a.password !== password) throw new Error('Invalid Login');
     if (!a.verified) throw new Error('Verify your school email before logging in.');
     db.sessionUserId = a.id;
@@ -213,7 +214,7 @@ export const api = {
     const email = input.email.trim().toLowerCase();
     if (!/^[^@\s]+@usc\.edu$/.test(email)) throw new Error('Please use your @usc.edu school email.');
     if (input.password.length < 8) throw new Error('Password must be at least 8 characters.');
-    for (const f of ['username', 'firstName', 'lastName', 'phone'] as const) {
+    for (const f of ['username', 'firstName', 'lastName'] as const) {
       if (!input[f].trim()) throw new Error('Please fill in every field.');
     }
     if (db.accounts.some((a) => a.username.toLowerCase() === input.username.trim().toLowerCase()))

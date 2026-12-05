@@ -1,9 +1,9 @@
 import { useState, type FormEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { api } from '../api/mockApi';
+import { api, DEMO_MODE } from '../api/client';
 import { PLACES } from '../api/places';
 import type { Ride, SignUpInput } from '../api/types';
-import { EyeIcon, LockIcon, MailIcon, UserIcon } from '../components/Icons';
+import { EyeIcon, LockIcon, MailIcon } from '../components/Icons';
 import { Logo } from '../components/Logo';
 import { RideMap } from '../components/RideMap';
 import { useAction, useToast } from '../components/Toast';
@@ -20,14 +20,14 @@ const HERO_RIDE: Ride = {
 };
 
 type Mode = 'login' | 'signup' | 'verify';
-const EMPTY: SignUpInput = { username: '', password: '', firstName: '', lastName: '', phone: '', email: '' };
+const EMPTY: SignUpInput = { username: '', password: '', firstName: '', lastName: '', email: '' };
 
 export function LoginPage() {
   const navigate = useNavigate();
   const run = useAction();
   const toast = useToast();
   const [mode, setMode] = useState<Mode>('login');
-  const [username, setUsername] = useState('');
+  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPw, setShowPw] = useState(false);
   const [form, setForm] = useState<SignUpInput>(EMPTY);
@@ -43,7 +43,7 @@ export function LoginPage() {
     e.preventDefault();
     setError('');
     try {
-      await api.login(username, password);
+      await api.login(email, password);
       navigate('/');
     } catch (err) {
       setError((err as Error).message);
@@ -55,10 +55,20 @@ export function LoginPage() {
     setError('');
     try {
       const devCode = await api.signUp(form);
-      toast(`Demo mode: your verification code is ${devCode}`, 'info');
+      if (devCode) {
+        toast(`Demo mode: your verification code is ${devCode}`, 'info');
+      }
+      setCode('');
       setMode('verify');
     } catch (err) {
       setError((err as Error).message);
+    }
+  };
+
+  const resend = () => {
+    if (api.resendCode) {
+      const send = api.resendCode;
+      run(() => send(form.email), 'We sent you a new code.');
     }
   };
 
@@ -87,7 +97,7 @@ export function LoginPage() {
             <form onSubmit={login}>
               <h1>Get moving with RideOn</h1>
               <p className="muted">Connect with classmates and share the ride.</p>
-              <label className="icon-input"><UserIcon /><input placeholder="Username" value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="username" /></label>
+              <label className="icon-input"><MailIcon /><input placeholder="School email (@usc.edu)" type="email" value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="email" /></label>
               <label className="icon-input">
                 <LockIcon />
                 <input placeholder="Password" type={showPw ? 'text' : 'password'} value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" />
@@ -98,7 +108,7 @@ export function LoginPage() {
               <div className="or">or</div>
               <button type="button" className="btn btn-outline full" onClick={() => { setMode('signup'); setError(''); }}>Create an account</button>
               <p className="hint"><MailIcon /> Use your USC email to get verified.</p>
-              <p className="demo-hint">Demo login: <code>tommy</code> / <code>fighton123</code></p>
+              {DEMO_MODE && <p className="demo-hint">Demo login: <code>tommy@usc.edu</code> / <code>fighton123</code></p>}
             </form>
           )}
 
@@ -111,7 +121,6 @@ export function LoginPage() {
               </div>
               <input placeholder="Username" {...field('username')} />
               <input placeholder="Password (8+ characters)" type="password" {...field('password')} />
-              <input placeholder="Phone number" type="tel" {...field('phone')} />
               <input placeholder="School email (@usc.edu)" type="email" {...field('email')} />
               {error && <p className="form-error">{error}</p>}
               <button className="btn btn-primary full" type="submit">Submit</button>
@@ -122,9 +131,10 @@ export function LoginPage() {
           {mode === 'verify' && (
             <form onSubmit={verify}>
               <h1>Check your inbox</h1>
-              <p className="muted">We sent a 6-digit code to <strong>{form.email}</strong>. Enter it to start using RideOn.</p>
-              <input className="code-input" inputMode="numeric" maxLength={6} placeholder="••••••" value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))} />
-              <button className="btn btn-primary full" type="submit" disabled={code.length !== 6}>Verify email</button>
+              <p className="muted">We sent a verification code to <strong>{form.email}</strong>. Enter it to start using RideOn. (Check your spam folder too.)</p>
+              <input className="code-input" inputMode="numeric" maxLength={8} placeholder="••••••" value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))} />
+              <button className="btn btn-primary full" type="submit" disabled={code.length < 6}>Verify email</button>
+              {!DEMO_MODE && <button type="button" className="btn btn-link" onClick={resend}>Resend code</button>}
               <button type="button" className="btn btn-link" onClick={() => setMode('signup')}>Use a different email</button>
             </form>
           )}

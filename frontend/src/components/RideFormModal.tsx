@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { api } from '../api/mockApi';
+import { api } from '../api/client';
 import type { Place, Ride } from '../api/types';
 import { defaultDeparture, toInputValue } from '../format';
 import { CalendarIcon, FlagIcon, PinIcon, UsersIcon, XIcon } from './Icons';

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { NavLink, useNavigate } from 'react-router-dom';
-import { api } from '../api/mockApi';
+import { api, DEMO_MODE } from '../api/client';
 import { useStore } from '../useStore';
 import { Avatar } from './Avatar';
 import { BellIcon, CarIcon, LogoutIcon, MapIcon } from './Icons';
@@ -65,7 +65,7 @@ export function NavBar() {
               <strong>{user.firstName} {user.lastName}</strong>
               <span className="muted">{user.email}</span>
             </div>
-            <button onClick={() => { api.resetDemoData(); navigate('/login'); }}>Reset demo data</button>
+            {DEMO_MODE && <button onClick={() => { api.resetDemoData(); navigate('/login'); }}>Reset demo data</button>}
             <button onClick={() => { api.logout(); navigate('/login'); }}><LogoutIcon /> Log out</button>
           </div>
         )}
