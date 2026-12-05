@@ -16,14 +16,15 @@ public class MessageTest {
         System.out.println("1. Checking environment variables...");
         String url = System.getenv("SUPABASE_DB_URL");
         if (url == null || url.isBlank()) {
-            System.out.println("   SUPABASE_DB_URL is not set. Set it (and the other two) and run again.");
+            System.out.println("   SUPABASE_DB_URL is not set. Set it (and the other SUPABASE_* variables) and run again.");
             return;
         }
 
         System.out.println("2. Getting the test user...");
         User sender = User.findByEmail("testuser@usc.edu");
         if (sender == null) {
-            sender = User.register("testuser", "testuser@usc.edu", "password123");
+            System.out.println("   No testuser@usc.edu account yet. Run UserTest first to create and verify it.");
+            return;
         }
         System.out.println("   Using " + sender.getUsername());
 

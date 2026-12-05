@@ -1,124 +1,153 @@
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import java.io.IOException;
 import java.io.Serializable;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
-import java.security.SecureRandom;
-import java.security.spec.InvalidKeySpecException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Base64;
 import java.util.Collections;
 import java.util.List;
-import java.util.UUID;
-
-import javax.crypto.SecretKeyFactory;
-import javax.crypto.spec.PBEKeySpec;
+import java.util.Locale;
 
 /**
  * Represents a student account in the carpool app.
  *
+ * Passwords and email verification are handled by Supabase Auth. This class never sees,
+ * hashes, or stores a password: it forwards the password to Supabase over HTTPS and keeps
+ * the access token Supabase returns.
+ *
  * Responsibilities:
- *  - Store and protect the account's identity and credentials (password is hashed + salted)
- *  - Represent a student as a unique, identifiable account (unique userID, username, email)
+ *  - Sign up, verify the school email, log in, and log out through Supabase Auth
+ *  - Represent a student as a unique, identifiable account (userID = the Supabase Auth user id)
  *  - Track authentication status (logged in / out, failed attempts, temporary lockout)
  *  - Provide the contact email for notifications
  *
- * Storage: accounts live in the Supabase Postgres "users" table (see users_table.sql).
- * The database is the source of truth for uniqueness and for failed-login / lockout
- * state, so it stays correct across server restarts and across multiple User objects
- * for the same account. Whether a user is logged in is session state and is kept
- * only in memory (store the User object in the HttpSession after a successful login()).
+ * Storage:
+ *  - Supabase Auth (auth.users) holds the email, password, and whether the email is verified.
+ *  - Our "users" table (users_table.sql) holds the profile: username, name, and the
+ *    failed-login / lockout counters. Its user_id is the same id as auth.users.
  *
  * Getting a User:
- *  - User.register(username, email, password)   create a new account
- *  - User.findByEmail(email)                    load an account (e.g. on the login page)
- *  - User.findByID(userID)                      load an account by its ID
+ *  - User.register(...)                   create an account; Supabase emails a verification code
+ *  - User.verifyEmail(email, code)        confirm the code; returns the user, logged in
+ *  - User.login(email, password)          returns the user, logged in, or null for "Invalid Login"
+ *  - User.fromAccessToken(token)          the logged-in user behind a token (used by ChatServer
+ *                                         and by every backend request from the frontend)
+ *  - User.findByEmail / User.findByID     load a profile (logged out), e.g. to show a name
  *
- * Connection settings come from environment variables so no passwords end up in git:
+ * Settings come from environment variables so no keys end up in git:
+ *  SUPABASE_URL          e.g. https://<project-ref>.supabase.co
+ *  SUPABASE_PUBLISHABLE_KEY  the project's publishable key (sb_publishable_...)
  *  SUPABASE_DB_URL       e.g. jdbc:postgresql://<host>:5432/postgres?sslmode=require
  *  SUPABASE_DB_USER      e.g. postgres (or the pooler user Supabase shows you)
  *  SUPABASE_DB_PASSWORD  your database password
- * Requires the PostgreSQL JDBC driver (org.postgresql:postgresql) on the classpath.
  */
 public class User implements Serializable {
 
-    private static final long serialVersionUID = 1L;
+    private static final long serialVersionUID = 2L;
 
     // ---------- Constants ----------
+    public static final String SCHOOL_EMAIL_DOMAIN = "@usc.edu";
     private static final int MAX_FAILED_ATTEMPTS = 5;
     private static final long LOCKOUT_DURATION_MS = 5 * 60 * 1000; // 5 minutes
     private static final int MIN_PASSWORD_LENGTH = 8;
 
-    private static final String HASH_ALGORITHM = "PBKDF2WithHmacSHA256";
-    private static final int HASH_ITERATIONS = 210000;
-    private static final int HASH_KEY_LENGTH_BITS = 256;
-    private static final int SALT_LENGTH_BYTES = 16;
-
+    private static final String SUPABASE_URL_ENV = "SUPABASE_URL";
+    private static final String SUPABASE_KEY_ENV = "SUPABASE_PUBLISHABLE_KEY";
     private static final String DB_URL_ENV = "SUPABASE_DB_URL";
     private static final String DB_USER_ENV = "SUPABASE_DB_USER";
     private static final String DB_PASSWORD_ENV = "SUPABASE_DB_PASSWORD";
     private static final String UNIQUE_VIOLATION_STATE = "23505";
+    private static final Duration HTTP_TIMEOUT = Duration.ofSeconds(10);
 
     private static final String SELECT_COLUMNS =
-            "select user_id, username, email, password_hash, password_salt, "
+            "select user_id, username, email, first_name, last_name, "
                     + "failed_login_attempts, lockout_until from users ";
 
-    // ---------- Identity & credentials ----------
-    private final String userID;
+    private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(HTTP_TIMEOUT).build();
+
+    // Set only by the tests (TestSupport.FakeAuth) so they never contact the real Supabase.
+    private static volatile String testAuthUrl;
+    private static volatile String testAuthKey;
+
+    // ---------- Identity ----------
+    private final String userID;        // same as the Supabase Auth user id
     private final String username;
     private final String email;
-    // transient: never included when a User is sent over a socket (e.g. as a Message sender)
-    // or turned into JSON by Gson.
-    private final transient String passwordHash;   // never the plain-text password
-    private final transient String passwordSalt;
+    private final String firstName;
+    private final String lastName;
 
     // ---------- Authentication state ----------
-    private boolean isLoggedIn;                    // session only, not stored in the database
-    private int failedLoginAttempts;               // mirrored from the database
-    private long lockoutUntil;                     // epoch millis; 0 means not locked
+    private boolean isLoggedIn;                  // session only, not stored in the database
+    private transient String accessToken;        // Supabase session token; never serialized
+    private int failedLoginAttempts;             // mirrored from the database
+    private long lockoutUntil;                   // epoch millis; 0 means not locked
 
     // ---------- Composition ----------
     private final List<JoinRequest> joinRequests;   // requests this user has sent
     private final List<Ride> rides;                 // ride groups this user is in (as creator or rider)
 
     // =====================================================================
-    // Construction (private: use register() or findByEmail() / findByID())
+    // Construction (private: use the static methods above)
+    //
+    // Tests build users by reflection with this exact parameter list
+    // (String x5, int, long), so keep it unchanged.
     // =====================================================================
 
-    private User(String userID, String username, String email, String passwordHash,
-                 String passwordSalt, int failedLoginAttempts, long lockoutUntil) {
+    private User(String userID, String username, String email, String firstName,
+                 String lastName, int failedLoginAttempts, long lockoutUntil) {
         this.userID = userID;
         this.username = username;
         this.email = email;
-        this.passwordHash = passwordHash;
-        this.passwordSalt = passwordSalt;
+        this.firstName = firstName;
+        this.lastName = lastName;
         this.isLoggedIn = false;                   // users are logged out by default
+        this.accessToken = null;
         this.failedLoginAttempts = failedLoginAttempts;
         this.lockoutUntil = lockoutUntil;
         this.joinRequests = new ArrayList<>();
         this.rides = new ArrayList<>();
     }
 
+    // =====================================================================
+    // Sign up and email verification
+    // =====================================================================
+
     /**
-     * Creates a brand-new account and saves it to the database.
-     * The new user starts logged out.
+     * Creates an account in Supabase Auth and saves the profile row in the users table.
+     * Supabase then emails a verification code to the school email. The user stays
+     * logged out and cannot log in until verifyEmail() succeeds.
      *
-     * @throws IllegalArgumentException if a field is invalid, or the username / email is taken
+     * @return the new user (logged out, email not yet verified)
+     * @throws IllegalArgumentException if a field is invalid, the email isn't a school email,
+     *                                  or the username / email is already taken
+     * @throws IOException  if Supabase Auth can't be reached
      * @throws SQLException if the database can't be reached
      */
-    public static User register(String username, String email, String password) throws SQLException {
+    public static User register(String username, String email, String password,
+                                String firstName, String lastName) throws IOException, SQLException {
         validateUsername(username);
         validateEmail(email);
         validatePassword(password);
+        validateName(firstName, "First name");
+        validateName(lastName, "Last name");
 
         String normalizedUsername = username.trim();
-        String normalizedEmail = email.trim().toLowerCase();
+        String normalizedEmail = normalizeEmail(email);
+        String trimmedFirst = firstName.trim();
+        String trimmedLast = lastName.trim();
 
-        // Friendly early check. The unique constraints below are what actually guarantee it.
+        // Check before creating the Supabase account, so a taken username doesn't leave
+        // an Auth account behind with no profile. The unique constraints are the real guarantee.
         if (isUsernameTaken(normalizedUsername)) {
             throw new IllegalArgumentException("Username is already taken.");
         }
@@ -126,19 +155,33 @@ public class User implements Serializable {
             throw new IllegalArgumentException("Email is already registered.");
         }
 
-        String newUserID = UUID.randomUUID().toString();
-        String salt = generateSalt();
-        String hash = hashPassword(password, salt);
+        JsonObject metadata = new JsonObject();
+        metadata.addProperty("username", normalizedUsername);
+        metadata.addProperty("first_name", trimmedFirst);
+        metadata.addProperty("last_name", trimmedLast);
+        JsonObject body = new JsonObject();
+        body.addProperty("email", normalizedEmail);
+        body.addProperty("password", password);
+        body.add("data", metadata);
 
-        String sql = "insert into users (user_id, username, email, password_hash, password_salt) "
+        HttpResponse<String> response = sendAuthRequest("POST", "/auth/v1/signup", body, null);
+        if (response.statusCode() != 200) {
+            throw new IllegalArgumentException(authErrorMessage(response, "Sign-up failed."));
+        }
+        String newUserID = extractUserID(parseObject(response.body()));
+        if (newUserID == null) {
+            throw new IOException("Supabase sign-up response had no user id.");
+        }
+
+        String sql = "insert into users (user_id, username, email, first_name, last_name) "
                 + "values (?::uuid, ?, ?, ?, ?)";
         try (Connection conn = getConnection();
              PreparedStatement stmt = conn.prepareStatement(sql)) {
             stmt.setString(1, newUserID);
             stmt.setString(2, normalizedUsername);
             stmt.setString(3, normalizedEmail);
-            stmt.setString(4, hash);
-            stmt.setString(5, salt);
+            stmt.setString(4, trimmedFirst);
+            stmt.setString(5, trimmedLast);
             stmt.executeUpdate();
         } catch (SQLException e) {
             // Two people registering the same name at the same moment: the database rejects one.
@@ -152,15 +195,144 @@ public class User implements Serializable {
             throw e;
         }
 
-        return new User(newUserID, normalizedUsername, normalizedEmail, hash, salt, 0, 0);
+        return new User(newUserID, normalizedUsername, normalizedEmail, trimmedFirst, trimmedLast, 0, 0);
     }
 
     /**
-     * Loads an account by email.
+     * Checks the code from the verification email. On success Supabase marks the email as
+     * verified and starts a session, so the returned user is already logged in.
      *
-     * @return the user, or null if no account has that email
-     * @throws SQLException if the database can't be reached
+     * @return the verified user, logged in
+     * @throws IllegalArgumentException if the code is wrong or expired
      */
+    public static User verifyEmail(String email, String code) throws IOException, SQLException {
+        if (email == null || code == null || code.isBlank()) {
+            throw new IllegalArgumentException("Email and verification code are required.");
+        }
+        JsonObject body = new JsonObject();
+        body.addProperty("type", "email");
+        body.addProperty("email", normalizeEmail(email));
+        body.addProperty("token", code.trim());
+
+        HttpResponse<String> response = sendAuthRequest("POST", "/auth/v1/verify", body, null);
+        if (response.statusCode() != 200) {
+            throw new IllegalArgumentException("Invalid or expired verification code.");
+        }
+        return userFromSession(parseObject(response.body()));
+    }
+
+    /** Emails a new verification code (for a "Resend code" button). */
+    public static void resendVerificationCode(String email) throws IOException {
+        if (email == null || email.isBlank()) {
+            throw new IllegalArgumentException("Email is required.");
+        }
+        JsonObject body = new JsonObject();
+        body.addProperty("type", "signup");
+        body.addProperty("email", normalizeEmail(email));
+
+        HttpResponse<String> response = sendAuthRequest("POST", "/auth/v1/resend", body, null);
+        if (response.statusCode() != 200) {
+            throw new IllegalStateException(authErrorMessage(response, "Could not resend the code."));
+        }
+    }
+
+    // =====================================================================
+    // Core functions: login / logout
+    // =====================================================================
+
+    /**
+     * Checks the email and password with Supabase Auth.
+     * On a match the returned user is logged in and the failed-attempt counter resets.
+     * On a mismatch the attempt is counted in the database; after MAX_FAILED_ATTEMPTS
+     * the account is locked for LOCKOUT_DURATION_MS.
+     * Only the login-attempt columns are written; the account's data never changes.
+     *
+     * @return the logged-in user, or null for a wrong email or password ("Invalid Login")
+     * @throws IllegalStateException if the account is locked or the email isn't verified yet
+     *                               (the message says which, for the login page)
+     */
+    public static User login(String email, String password) throws IOException, SQLException {
+        if (email == null || password == null) {
+            return null;
+        }
+        User profile = findByEmail(email);
+        if (profile == null) {
+            return null;
+        }
+
+        if (profile.isLockedOut()) {
+            throw new IllegalStateException("Too many failed attempts. Try again in a few minutes.");
+        }
+
+        JsonObject body = new JsonObject();
+        body.addProperty("email", profile.email);
+        body.addProperty("password", password);
+        HttpResponse<String> response =
+                sendAuthRequest("POST", "/auth/v1/token?grant_type=password", body, null);
+
+        if (response.statusCode() == 200) {
+            profile.resetFailedAttempts();
+            JsonObject session = parseObject(response.body());
+            profile.accessToken = stringField(session, "access_token");
+            profile.isLoggedIn = true;
+            return profile;
+        }
+        if ("email_not_confirmed".equals(authErrorCode(response))) {
+            throw new IllegalStateException("Please verify your school email before logging in.");
+        }
+        profile.recordFailedAttempt();
+        return null;
+    }
+
+    /**
+     * Ends the active session in Supabase and marks the user as logged out, so no further
+     * action can be taken without logging in again. Does not change the user's account data.
+     */
+    public synchronized void logout() {
+        String token = this.accessToken;
+        this.accessToken = null;
+        this.isLoggedIn = false;
+        if (token == null) {
+            return;
+        }
+        try {
+            sendAuthRequest("POST", "/auth/v1/logout", null, token);
+        } catch (IOException | RuntimeException e) {
+            // The user is logged out here either way; the token also expires on its own.
+            System.err.println("Supabase logout failed: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Returns the logged-in user who owns this Supabase access token, or null if the token
+     * is missing, expired, or invalid. The frontend sends the token with every request and
+     * with the chat "auth" message; this is how the backend knows who is asking.
+     */
+    public static User fromAccessToken(String token) throws IOException, SQLException {
+        if (token == null || token.isBlank()) {
+            return null;
+        }
+        HttpResponse<String> response = sendAuthRequest("GET", "/auth/v1/user", null, token);
+        if (response.statusCode() != 200) {
+            return null;
+        }
+        String id = stringField(parseObject(response.body()), "id");
+        User user = findByID(id);
+        if (user == null) {
+            return null;
+        }
+        synchronized (user) {
+            user.accessToken = token;
+            user.isLoggedIn = true;
+        }
+        return user;
+    }
+
+    // =====================================================================
+    // Loading profiles (always returned logged out)
+    // =====================================================================
+
+    /** @return the user with this email, or null if there isn't one */
     public static User findByEmail(String email) throws SQLException {
         if (email == null || email.isBlank()) {
             return null;
@@ -168,17 +340,12 @@ public class User implements Serializable {
         String sql = SELECT_COLUMNS + "where email = ?";
         try (Connection conn = getConnection();
              PreparedStatement stmt = conn.prepareStatement(sql)) {
-            stmt.setString(1, email.trim().toLowerCase());
+            stmt.setString(1, normalizeEmail(email));
             return readOneUser(stmt);
         }
     }
 
-    /**
-     * Loads an account by its userID.
-     *
-     * @return the user, or null if no account has that ID
-     * @throws SQLException if the database can't be reached
-     */
+    /** @return the user with this ID, or null if there isn't one */
     public static User findByID(String userID) throws SQLException {
         if (userID == null || userID.isBlank()) {
             return null;
@@ -204,57 +371,7 @@ public class User implements Serializable {
         if (email == null || email.isBlank()) {
             return false;
         }
-        return rowExists("select 1 from users where email = ?", email.trim().toLowerCase());
-    }
-
-    // =====================================================================
-    // Core functions
-    // =====================================================================
-
-    /**
-     * Checks the email and password against the stored credentials.
-     * On a match the user is marked logged in and the failed-attempt counter resets.
-     * On a mismatch the attempt is rejected and counted in the database; after
-     * MAX_FAILED_ATTEMPTS the account is locked for LOCKOUT_DURATION_MS.
-     * Only the login-attempt columns are written; the account's data never changes.
-     *
-     * @return true if login succeeded, false if rejected (bad credentials or locked)
-     * @throws SQLException if the database can't be reached
-     */
-    public synchronized boolean login(String email, String password) throws SQLException {
-        // Another server thread may have recorded failures for this account, so start fresh.
-        refreshLoginState();
-
-        if (isLockedOut()) {
-            return false;
-        }
-        if (email == null || password == null) {
-            recordFailedAttempt();
-            return false;
-        }
-
-        boolean emailMatches = this.email.equals(email.trim().toLowerCase());
-        String inputHash = hashPassword(password, this.passwordSalt);
-        boolean passwordMatches = MessageDigest.isEqual(
-                inputHash.getBytes(StandardCharsets.UTF_8),
-                this.passwordHash.getBytes(StandardCharsets.UTF_8));
-
-        if (emailMatches && passwordMatches) {
-            resetFailedAttempts();
-            this.isLoggedIn = true;
-            return true;
-        }
-
-        recordFailedAttempt();
-        return false;
-    }
-
-    /**
-     * Ends the active session. The user is treated as logged out and must log in
-     * again before taking any further action. Does not change the user's account data.
-     */
-    public synchronized void logout() {
-        this.isLoggedIn = false;
+        return rowExists("select 1 from users where email = ?", normalizeEmail(email));
     }
 
     // =====================================================================
@@ -275,6 +392,11 @@ public class User implements Serializable {
         if (!this.isLoggedIn) {
             throw new IllegalStateException("User must be logged in to perform this action.");
         }
+    }
+
+    /** The Supabase access token to hand to the frontend after login; null when logged out. */
+    public synchronized String getAccessToken() {
+        return this.accessToken;
     }
 
     /** @return true if the account is currently locked from too many failed logins */
@@ -314,6 +436,19 @@ public class User implements Serializable {
         return this.email;
     }
 
+    public String getFirstName() {
+        return this.firstName;
+    }
+
+    public String getLastName() {
+        return this.lastName;
+    }
+
+    /** "First Last", for the group-details pop-up and chat. */
+    public String getFullName() {
+        return this.firstName + " " + this.lastName;
+    }
+
     // =====================================================================
     // Composition: join requests and ride groups
     //
@@ -327,7 +462,7 @@ public class User implements Serializable {
         return Collections.unmodifiableList(new ArrayList<>(this.joinRequests));
     }
 
-    /** Called by Ride.requestToJoin() after it creates the JoinRequest. */
+    /** Called by the JoinRequest constructor. */
     public synchronized void addJoinRequest(JoinRequest request) {
         if (request == null) {
             throw new IllegalArgumentException("Join request cannot be null.");
@@ -388,8 +523,129 @@ public class User implements Serializable {
 
     @Override
     public String toString() {
-        // Deliberately leaves out the password hash and salt.
+        // Deliberately leaves out the access token.
         return "User{userID=" + this.userID + ", username=" + this.username + ", email=" + this.email + "}";
+    }
+
+    // =====================================================================
+    // Private helpers: Supabase Auth (HTTP)
+    // =====================================================================
+
+    /**
+     * Points User at a fake Supabase Auth server instead of SUPABASE_URL. Package-private and
+     * only called by TestSupport.FakeAuth; pass null to go back to the environment variables.
+     */
+    static void useAuthServerForTests(String baseUrl, String publishableKey) {
+        testAuthUrl = baseUrl;
+        testAuthKey = publishableKey;
+    }
+
+    /** Sends a request to Supabase Auth. bearerToken is the user's session token, or null. */
+    private static HttpResponse<String> sendAuthRequest(String method, String path, JsonObject body,
+                                                        String bearerToken) throws IOException {
+        String baseUrl = testAuthUrl;
+        String publishableKey = testAuthKey;
+        if (baseUrl == null) {
+            baseUrl = requireEnv(SUPABASE_URL_ENV);
+            publishableKey = requireEnv(SUPABASE_KEY_ENV);
+        }
+        while (baseUrl.endsWith("/")) {
+            baseUrl = baseUrl.substring(0, baseUrl.length() - 1);
+        }
+
+        HttpRequest.BodyPublisher publisher = HttpRequest.BodyPublishers.noBody();
+        if (body != null) {
+            publisher = HttpRequest.BodyPublishers.ofString(body.toString());
+        }
+        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(baseUrl + path))
+                .timeout(HTTP_TIMEOUT)
+                .header("apikey", publishableKey)
+                .header("Content-Type", "application/json")
+                .method(method, publisher);
+        // Only a user's session token goes in Authorization. Publishable keys aren't JWTs,
+        // so Supabase rejects them there.
+        if (bearerToken != null) {
+            builder.header("Authorization", "Bearer " + bearerToken);
+        }
+        HttpRequest request = builder.build();
+        try {
+            return HTTP.send(request, HttpResponse.BodyHandlers.ofString());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted while contacting Supabase Auth.", e);
+        }
+    }
+
+    /** Builds a logged-in User from a Supabase session response ({access_token, user: {id}}). */
+    private static User userFromSession(JsonObject session) throws IOException, SQLException {
+        String id = extractUserID(session);
+        User user = findByID(id);
+        if (user == null) {
+            throw new IOException("No profile row in the users table for Supabase user " + id + ".");
+        }
+        synchronized (user) {
+            user.accessToken = stringField(session, "access_token");
+            user.isLoggedIn = true;
+        }
+        return user;
+    }
+
+    /**
+     * Sign-up returns the user object itself when email confirmation is on, and a session
+     * with a nested "user" when it is off. Handles both.
+     */
+    private static String extractUserID(JsonObject response) {
+        JsonElement nested = response.get("user");
+        if (nested != null && nested.isJsonObject()) {
+            return stringField(nested.getAsJsonObject(), "id");
+        }
+        return stringField(response, "id");
+    }
+
+    /** Supabase Auth's machine-readable error code (e.g. "email_not_confirmed"), or null. */
+    private static String authErrorCode(HttpResponse<String> response) {
+        try {
+            return stringField(parseObject(response.body()), "error_code");
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    /** Supabase Auth's human-readable error message, or the fallback. */
+    private static String authErrorMessage(HttpResponse<String> response, String fallback) {
+        try {
+            JsonObject error = parseObject(response.body());
+            String[] keys = {"msg", "message", "error_description"};
+            for (String key : keys) {
+                String value = stringField(error, key);
+                if (value != null && !value.isBlank()) {
+                    return value;
+                }
+            }
+        } catch (RuntimeException e) {
+            // not JSON; use the fallback
+        }
+        return fallback;
+    }
+
+    private static JsonObject parseObject(String json) {
+        return JsonParser.parseString(json).getAsJsonObject();
+    }
+
+    private static String stringField(JsonObject obj, String name) {
+        JsonElement value = obj.get(name);
+        if (value == null || !value.isJsonPrimitive()) {
+            return null;
+        }
+        return value.getAsString();
+    }
+
+    private static String requireEnv(String name) throws IOException {
+        String value = System.getenv(name);
+        if (value == null || value.isBlank()) {
+            throw new IOException("Environment variable " + name + " is not set.");
+        }
+        return value;
     }
 
     // =====================================================================
@@ -413,8 +669,8 @@ public class User implements Serializable {
                     rs.getString("user_id"),
                     rs.getString("username"),
                     rs.getString("email"),
-                    rs.getString("password_hash"),
-                    rs.getString("password_salt"),
+                    rs.getString("first_name"),
+                    rs.getString("last_name"),
                     rs.getInt("failed_login_attempts"),
                     rs.getLong("lockout_until"));
         }
@@ -426,21 +682,6 @@ public class User implements Serializable {
             stmt.setString(1, value);
             try (ResultSet rs = stmt.executeQuery()) {
                 return rs.next();
-            }
-        }
-    }
-
-    /** Re-reads failed attempts and lockout time from the database. */
-    private void refreshLoginState() throws SQLException {
-        String sql = "select failed_login_attempts, lockout_until from users where user_id = ?::uuid";
-        try (Connection conn = getConnection();
-             PreparedStatement stmt = conn.prepareStatement(sql)) {
-            stmt.setString(1, this.userID);
-            try (ResultSet rs = stmt.executeQuery()) {
-                if (rs.next()) {
-                    this.failedLoginAttempts = rs.getInt("failed_login_attempts");
-                    this.lockoutUntil = rs.getLong("lockout_until");
-                }
             }
         }
     }
@@ -490,8 +731,12 @@ public class User implements Serializable {
     }
 
     // =====================================================================
-    // Private helpers: validation and hashing
+    // Private helpers: validation
     // =====================================================================
+
+    private static String normalizeEmail(String email) {
+        return email.trim().toLowerCase(Locale.ROOT);
+    }
 
     private static void validateUsername(String username) {
         if (username == null || username.isBlank()) {
@@ -503,6 +748,9 @@ public class User implements Serializable {
         if (email == null || !email.trim().matches("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$")) {
             throw new IllegalArgumentException("A valid email is required.");
         }
+        if (!normalizeEmail(email).endsWith(SCHOOL_EMAIL_DOMAIN)) {
+            throw new IllegalArgumentException("Please sign up with your " + SCHOOL_EMAIL_DOMAIN + " school email.");
+        }
     }
 
     private static void validatePassword(String password) {
@@ -512,23 +760,9 @@ public class User implements Serializable {
         }
     }
 
-    private static String generateSalt() {
-        byte[] salt = new byte[SALT_LENGTH_BYTES];
-        new SecureRandom().nextBytes(salt);
-        return Base64.getEncoder().encodeToString(salt);
-    }
-
-    private static String hashPassword(String password, String saltBase64) {
-        byte[] salt = Base64.getDecoder().decode(saltBase64);
-        PBEKeySpec spec = new PBEKeySpec(password.toCharArray(), salt, HASH_ITERATIONS, HASH_KEY_LENGTH_BITS);
-        try {
-            SecretKeyFactory factory = SecretKeyFactory.getInstance(HASH_ALGORITHM);
-            byte[] hash = factory.generateSecret(spec).getEncoded();
-            return Base64.getEncoder().encodeToString(hash);
-        } catch (NoSuchAlgorithmException | InvalidKeySpecException e) {
-            throw new IllegalStateException("Password hashing failed.", e);
-        } finally {
-            spec.clearPassword();
+    private static void validateName(String name, String label) {
+        if (name == null || name.isBlank()) {
+            throw new IllegalArgumentException(label + " is required.");
         }
     }
 }

@@ -1,12 +1,8 @@
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.google.gson.JsonObject;
-import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
-import java.io.OutputStream;
-import java.net.InetSocketAddress;
 import java.net.Socket;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -20,16 +16,12 @@ import org.junit.jupiter.api.Test;
  * a real ChatServer on a real port, a real WebSocket handshake, Supabase-token
  * auth, Chatroom, ClientHandler and Message persistence.
  *
- * Supabase Auth is replaced by a tiny local HTTP server that answers
- * GET /auth/v1/user the way Supabase does (200 + {"id":...} for a known token,
- * 401 otherwise). The database is TestSupport.FakeDb.
+ * Supabase Auth is TestSupport.FakeAuth and the database is TestSupport.FakeDb, so the
+ * server looks students up exactly as in production: User.fromAccessToken(token).
  */
 public class ChatServerTest {
 
-    private HttpServer fakeAuth;
     private ChatServer server;
-    private final Map<String, String> tokenToUserId = new ConcurrentHashMap<>();
-    private final Map<String, User> usersById = new ConcurrentHashMap<>();
     private final Map<String, Ride> ridesById = new ConcurrentHashMap<>();
     private final List<TestSupport.WsClient> clients = new ArrayList<>();
 
@@ -42,19 +34,6 @@ public class ChatServerTest {
     void setUp() throws Exception {
         TestSupport.FakeDb.reset();
 
-        fakeAuth = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
-        fakeAuth.createContext("/auth/v1/user", exchange -> {
-            String header = exchange.getRequestHeaders().getFirst("Authorization");
-            String token = header == null ? "" : header.replaceFirst("^Bearer ", "");
-            String userId = tokenToUserId.get(token);
-            byte[] body = (userId == null ? "{\"msg\":\"invalid JWT\"}" : "{\"id\":\"" + userId + "\"}")
-                    .getBytes(StandardCharsets.UTF_8);
-            exchange.sendResponseHeaders(userId == null ? 401 : 200, body.length);
-            try (OutputStream out = exchange.getResponseBody()) {
-                out.write(body);
-            }
-        });
-        fakeAuth.start();
 
         alice = addUser(TestSupport.loggedInUser("alice"), "alice-token");
         bob = addUser(TestSupport.loggedInUser("bob"), "bob-token");
@@ -64,8 +43,7 @@ public class ChatServerTest {
         ride.addRider(bob);
         ridesById.put(ride.getRideId(), ride);
 
-        server = new ChatServer(0, "http://localhost:" + fakeAuth.getAddress().getPort(), "anon-key",
-                usersById::get, ridesById::get);
+        server = new ChatServer(0, ridesById::get);
         server.start();
     }
 
@@ -75,12 +53,12 @@ public class ChatServerTest {
             c.close();
         }
         server.stop();
-        fakeAuth.stop(0);
     }
 
+    /** Saves the student's profile and gives them a live Supabase token. */
     private User addUser(User user, String token) {
-        usersById.put(user.getUserID(), user);
-        tokenToUserId.put(token, user.getUserID());
+        TestSupport.FakeDb.addUser(user);
+        TestSupport.FakeAuth.addToken(token, user.getUserID());
         return user;
     }
 
@@ -208,16 +186,13 @@ public class ChatServerTest {
 
     @Test
     void historySurvivesAServerRestart() throws Exception {
-        TestSupport.FakeDb.addUser(alice);                     // history only shows senders that still exist
-        TestSupport.FakeDb.addUser(bob);
         TestSupport.WsClient a = join("alice-token");
         TestSupport.WsClient b = join("bob-token");
         a.sendChat("before restart");
         b.read();
 
         server.stop();
-        server = new ChatServer(0, "http://localhost:" + fakeAuth.getAddress().getPort(), "anon-key",
-                usersById::get, ridesById::get);
+        server = new ChatServer(0, ridesById::get);
         server.start();
 
         TestSupport.WsClient c = connect();
@@ -325,36 +300,33 @@ public class ChatServerTest {
     // ---------- integration with the real login flow ----------
 
     /**
-     * In production ChatServer gets its users from the database (User.findByID),
-     * and a User loaded that way starts logged out. Chatroom.canAccess() requires
-     * isLoggedIn(), so a real student with a valid Supabase token is refused.
-     * This test registers a real account and wires findUserById the way
-     * production would, and expects that student to be able to chat.
+     * The real login flow end to end: sign up, verify, log in for a Supabase token,
+     * then chat with that token. ChatServer loads the student from the database with
+     * User.fromAccessToken, which marks them logged in, so Chatroom.canAccess() lets them in.
      */
     @Test
     void studentLoadedFromTheDatabaseWithAValidTokenCanChat() throws Exception {
-        User registered = User.register("dbstudent", "dbstudent@usc.edu", "password123");
+        User registered = TestSupport.register("dbstudent", "dbstudent@usc.edu", "password123");
         User creatorCopy = User.findByID(registered.getUserID());
         TestSupport.setLoggedIn(creatorCopy, true);              // the creator made the ride in their session
         Ride dbRide = TestSupport.ride(creatorCopy, 3);
         ridesById.put(dbRide.getRideId(), dbRide);
-        tokenToUserId.put("db-token", registered.getUserID());
-
-        server.stop();
-        server = new ChatServer(0, "http://localhost:" + fakeAuth.getAddress().getPort(), "anon-key",
-                id -> {
-                    try {
-                        return User.findByID(id);               // what production would do
-                    } catch (java.sql.SQLException e) {
-                        return null;
-                    }
-                },
-                ridesById::get);
-        server.start();
+        String token = User.login("dbstudent@usc.edu", "password123").getAccessToken();
 
         TestSupport.WsClient c = connect();
-        JsonObject reply = auth(c, "db-token", dbRide.getRideId());
+        JsonObject reply = auth(c, token, dbRide.getRideId());
         assertEquals("ok", reply.get("type").getAsString(),
                 "a student with a valid Supabase token was refused: " + reply);
+    }
+
+    @Test
+    void loggedOutTokenIsRejected() throws Exception {
+        TestSupport.register("goneaway", "goneaway@usc.edu", "password123");
+        User session = User.login("goneaway@usc.edu", "password123");
+        String token = session.getAccessToken();
+        session.logout();
+
+        TestSupport.WsClient c = connect();
+        assertEquals("Not logged in.", auth(c, token, ride.getRideId()).get("reason").getAsString());
     }
 }

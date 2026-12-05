@@ -1,5 +1,7 @@
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.IOException;
@@ -7,6 +9,7 @@ import java.io.OutputStream;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Proxy;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
@@ -30,10 +33,15 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.BooleanSupplier;
+import java.util.Locale;
 import java.util.logging.Logger;
 
 /**
  * Shared helpers for the backend tests. Nothing here talks to the real Supabase.
+ *
+ * FakeAuth is a local HTTP server that answers the Supabase Auth endpoints User calls
+ * (sign up, verify code, password login, get user, logout), so accounts and access
+ * tokens work end to end without the real Supabase. FakeDb.reset() also resets it.
  *
  * FakeDb is an in-memory stand-in for the two Supabase tables the Java code uses
  * (users, messages). It understands exactly the SQL statements User and Message send
@@ -74,6 +82,7 @@ public final class TestSupport {
             }
             users.clear();
             messages.clear();
+            FakeAuth.reset();
         }
 
         /** Puts an in-memory User into the users table, so User.findByID (and chat history) can find it. */
@@ -82,8 +91,8 @@ public final class TestSupport {
             row.put("user_id", user.getUserID());
             row.put("username", user.getUsername());
             row.put("email", user.getEmail());
-            row.put("password_hash", "unused");
-            row.put("password_salt", "unused");
+            row.put("first_name", user.getFirstName());
+            row.put("last_name", user.getLastName());
             row.put("failed_login_attempts", 0);
             row.put("lockout_until", 0L);
             users.put(user.getUserID(), row);
@@ -156,8 +165,8 @@ public final class TestSupport {
                 row.put("user_id", p.get(1));
                 row.put("username", username);
                 row.put("email", email);
-                row.put("password_hash", p.get(4));
-                row.put("password_salt", p.get(5));
+                row.put("first_name", p.get(4));
+                row.put("last_name", p.get(5));
                 row.put("failed_login_attempts", 0);
                 row.put("lockout_until", 0L);
                 users.put((String) p.get(1), row);
@@ -261,6 +270,194 @@ public final class TestSupport {
     }
 
     // =====================================================================
+    // Fake Supabase Auth
+    // =====================================================================
+
+    /**
+     * Answers the Supabase Auth REST endpoints User uses, the way Supabase does:
+     *  POST /auth/v1/signup                     new unverified account, emails a code (see codeFor)
+     *  POST /auth/v1/verify                     right code -> verified + session
+     *  POST /auth/v1/resend                     new code
+     *  POST /auth/v1/token?grant_type=password  session, or 400 invalid_credentials / email_not_confirmed
+     *  GET  /auth/v1/user                       {"id":...} for a live token, 403 otherwise
+     *  POST /auth/v1/logout                     ends that token's session
+     * Like Supabase, it requires the key in the apikey header and refuses it as a Bearer token.
+     */
+    public static final class FakeAuth {
+
+        public static final String KEY = "sb_publishable_test";
+
+        private static final Map<String, Account> accounts = new ConcurrentHashMap<>();   // by email
+        private static final Map<String, String> codes = new ConcurrentHashMap<>();       // email -> code
+        private static final Map<String, String> tokens = new ConcurrentHashMap<>();      // token -> user id
+        private static HttpServer server;
+
+        private static final class Account {
+            final String id;
+            final String password;
+            volatile boolean confirmed;
+
+            Account(String id, String password) {
+                this.id = id;
+                this.password = password;
+            }
+        }
+
+        private FakeAuth() {
+        }
+
+        /** Starts the server once, points User at it, and forgets every account and token. */
+        public static synchronized void reset() {
+            if (server == null) {
+                try {
+                    server = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
+                } catch (IOException e) {
+                    throw new IllegalStateException(e);
+                }
+                server.createContext("/auth/v1/", FakeAuth::handle);
+                server.start();
+            }
+            User.useAuthServerForTests("http://localhost:" + server.getAddress().getPort(), KEY);
+            accounts.clear();
+            codes.clear();
+            tokens.clear();
+        }
+
+        /** The code Supabase would have emailed to this address (null if none). */
+        public static String codeFor(String email) {
+            return codes.get(email.trim().toLowerCase(Locale.ROOT));
+        }
+
+        /** True if Supabase Auth has an account for this email; the password lives only here. */
+        public static boolean hasAccount(String email) {
+            return accounts.containsKey(email.trim().toLowerCase(Locale.ROOT));
+        }
+
+        /** Gives a user a live access token without a password (for in-memory test users). */
+        public static void addToken(String token, String userId) {
+            tokens.put(token, userId);
+        }
+
+        private static void handle(HttpExchange exchange) throws IOException {
+            try {
+                String apiKey = exchange.getRequestHeaders().getFirst("apikey");
+                String authorization = exchange.getRequestHeaders().getFirst("Authorization");
+                if (!KEY.equals(apiKey)) {
+                    send(exchange, 401, "{\"message\":\"No API key found in request\"}");
+                    return;
+                }
+                if (("Bearer " + KEY).equals(authorization)) {
+                    send(exchange, 401, "{\"message\":\"Publishable keys are not JWTs\"}");
+                    return;
+                }
+                String path = exchange.getRequestURI().getPath();
+                String query = exchange.getRequestURI().getQuery();
+                String method = exchange.getRequestMethod();
+                JsonObject body = new JsonObject();
+                byte[] raw = exchange.getRequestBody().readAllBytes();
+                if (raw.length > 0) {
+                    body = JsonParser.parseString(new String(raw, StandardCharsets.UTF_8)).getAsJsonObject();
+                }
+
+                if (method.equals("POST") && path.equals("/auth/v1/signup")) {
+                    String email = body.get("email").getAsString();
+                    if (accounts.containsKey(email)) {
+                        send(exchange, 422, "{\"error_code\":\"user_already_exists\",\"msg\":\"User already registered\"}");
+                        return;
+                    }
+                    Account account = new Account(UUID.randomUUID().toString(), body.get("password").getAsString());
+                    accounts.put(email, account);
+                    codes.put(email, newCode());
+                    send(exchange, 200, "{\"id\":\"" + account.id + "\",\"email\":\"" + email + "\"}");
+                } else if (method.equals("POST") && path.equals("/auth/v1/verify")) {
+                    String email = body.get("email").getAsString();
+                    Account account = accounts.get(email);
+                    String code = codes.get(email);
+                    if (account == null || code == null || !code.equals(body.get("token").getAsString())) {
+                        send(exchange, 403, "{\"error_code\":\"otp_expired\",\"msg\":\"Token has expired or is invalid\"}");
+                        return;
+                    }
+                    account.confirmed = true;
+                    codes.remove(email);
+                    send(exchange, 200, session(account.id));
+                } else if (method.equals("POST") && path.equals("/auth/v1/resend")) {
+                    String email = body.get("email").getAsString();
+                    Account account = accounts.get(email);
+                    if (account != null && !account.confirmed) {
+                        codes.put(email, newCode());
+                    }
+                    send(exchange, 200, "{}");
+                } else if (method.equals("POST") && path.equals("/auth/v1/token")
+                        && "grant_type=password".equals(query)) {
+                    Account account = accounts.get(body.get("email").getAsString());
+                    if (account == null || !account.password.equals(body.get("password").getAsString())) {
+                        send(exchange, 400, "{\"error_code\":\"invalid_credentials\",\"msg\":\"Invalid login credentials\"}");
+                    } else if (!account.confirmed) {
+                        send(exchange, 400, "{\"error_code\":\"email_not_confirmed\",\"msg\":\"Email not confirmed\"}");
+                    } else {
+                        send(exchange, 200, session(account.id));
+                    }
+                } else if (method.equals("GET") && path.equals("/auth/v1/user")) {
+                    String userId = tokens.get(bearer(authorization));
+                    if (userId == null) {
+                        send(exchange, 403, "{\"error_code\":\"bad_jwt\",\"msg\":\"invalid JWT\"}");
+                    } else {
+                        send(exchange, 200, "{\"id\":\"" + userId + "\"}");
+                    }
+                } else if (method.equals("POST") && path.equals("/auth/v1/logout")) {
+                    tokens.remove(bearer(authorization));
+                    send(exchange, 204, null);
+                } else {
+                    send(exchange, 404, "{\"msg\":\"FakeAuth does not know " + method + " " + path + "\"}");
+                }
+            } catch (RuntimeException e) {
+                send(exchange, 500, "{\"msg\":\"FakeAuth error: " + e + "\"}");
+            }
+        }
+
+        private static String session(String userId) {
+            String token = "token-" + UUID.randomUUID();
+            tokens.put(token, userId);
+            return "{\"access_token\":\"" + token + "\",\"token_type\":\"bearer\",\"user\":{\"id\":\"" + userId + "\"}}";
+        }
+
+        private static String bearer(String authorization) {
+            if (authorization == null || !authorization.startsWith("Bearer ")) {
+                return "";
+            }
+            return authorization.substring("Bearer ".length());
+        }
+
+        private static String newCode() {
+            return String.format("%06d", (int) (Math.random() * 1_000_000));
+        }
+
+        private static void send(HttpExchange exchange, int status, String json) throws IOException {
+            if (json == null) {
+                exchange.sendResponseHeaders(status, -1);
+                exchange.close();
+                return;
+            }
+            byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(status, bytes.length);
+            try (OutputStream out = exchange.getResponseBody()) {
+                out.write(bytes);
+            }
+        }
+    }
+
+    /**
+     * Signs up AND verifies an account through the real User code (against FakeAuth and FakeDb),
+     * so it can log in. Returns the user from register(): logged out.
+     */
+    public static User register(String username, String email, String password) throws Exception {
+        User user = User.register(username, email, password, username, "Trojan");
+        User.verifyEmail(email, FakeAuth.codeFor(email)).logout();
+        return user;
+    }
+
+    // =====================================================================
     // Users and rides
     // =====================================================================
 
@@ -276,7 +473,7 @@ public final class TestSupport {
             Constructor<User> ctor = User.class.getDeclaredConstructor(
                     String.class, String.class, String.class, String.class, String.class, int.class, long.class);
             ctor.setAccessible(true);
-            return ctor.newInstance(UUID.randomUUID().toString(), name, name + "@usc.edu", "unused", "unused", 0, 0L);
+            return ctor.newInstance(UUID.randomUUID().toString(), name, name + "@usc.edu", name, "Trojan", 0, 0L);
         } catch (ReflectiveOperationException e) {
             throw new IllegalStateException(e);
         }

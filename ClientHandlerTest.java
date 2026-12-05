@@ -38,7 +38,7 @@ public class ClientHandlerTest {
     void setUp() throws Exception {
         TestSupport.FakeDb.reset();
         listener = new ServerSocket(0);
-        server = new ChatServer(0, "http://localhost", "key", id -> null, id -> null);
+        server = new ChatServer(0, id -> null);
 
         alice = TestSupport.loggedInUser("alice");
         bob = TestSupport.loggedInUser("bob");

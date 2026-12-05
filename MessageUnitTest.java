@@ -83,7 +83,7 @@ public class MessageUnitTest {
 
     @Test
     void saveAndLoadRoundTripPreservesEverything() throws Exception {
-        User sender = User.register("roundtrip", "roundtrip@usc.edu", "password123");
+        User sender = TestSupport.register("roundtrip", "roundtrip@usc.edu", "password123");
         Message m = Message.create(rideId, sender, "round trip");
         m.save();
         m.save();                                               // retry doesn't duplicate

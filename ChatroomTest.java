@@ -28,7 +28,7 @@ public class ChatroomTest {
     @BeforeEach
     void setUp() throws Exception {
         TestSupport.FakeDb.reset();
-        server = new ChatServer(0, "http://localhost", "key", id -> null, id -> null);
+        server = new ChatServer(0, id -> null);
         alice = TestSupport.loggedInUser("alice");
         bob = TestSupport.loggedInUser("bob");
         outsider = TestSupport.loggedInUser("outsider");
@@ -162,9 +162,9 @@ public class ChatroomTest {
 
     @Test
     void historyIsLoadedFromTheDatabaseOldestFirst() throws Exception {
-        // FakeDb resolves senders with User.findByID, so register real (fake-DB) accounts
-        User a = User.register("histA", "hista@usc.edu", "password123");
-        User b = User.register("histB", "histb@usc.edu", "password123");
+        // FakeDb resolves senders with User.findByID, so register real (fake-DB + fake-Auth) accounts
+        User a = TestSupport.register("histA", "hista@usc.edu", "password123");
+        User b = TestSupport.register("histB", "histb@usc.edu", "password123");
         Ride r = TestSupport.ride(a, 3);
         r.addRider(b);
         Instant now = Instant.now();

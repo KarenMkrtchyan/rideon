@@ -5,11 +5,7 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.net.ServerSocket;
 import java.net.Socket;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.time.Duration;
+import java.sql.SQLException;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -23,21 +19,17 @@ import java.util.function.Function;
  * Multithreaded chat server: one thread per connected student.
  *
  * Protocol (WebSocket, JSON text messages):
- *   client -> {"type":"auth","token":"<Supabase access token>","rideId":"..."}
+ *   client -> {"type":"auth","token":"<Supabase access token from User.login>","rideId":"..."}
  *   server -> {"type":"ok"}, or {"type":"error","reason":"..."} and then closes
  * After "ok", the connection belongs to a ClientHandler.
  */
 public class ChatServer {
 
-    public static final int DEFAULT_PORT = 8080;
+    public static final int DEFAULT_PORT = 8081;   // Tomcat uses 8080
     private static final int AUTH_TIMEOUT_MS = 10_000;
 
     private final int port;
-    private final String supabaseUrl;
-    private final String supabaseKey;
-    private final Function<String, User> findUserById;
     private final Function<String, Ride> findRideById;
-    private final HttpClient http = HttpClient.newHttpClient();
 
     private final Map<String, Chatroom> rooms = new ConcurrentHashMap<>();
     private final Set<ClientHandler> handlers = ConcurrentHashMap.newKeySet();
@@ -45,12 +37,12 @@ public class ChatServer {
     private ExecutorService connectionThreads;
     private volatile boolean running;
 
-    public ChatServer(int port, String supabaseUrl, String supabaseKey,
-                      Function<String, User> findUserById, Function<String, Ride> findRideById) {
+    /**
+     * @param findRideById looks up the live Ride object the rest of the app uses
+     *                     (so membership changes show up in chat access right away)
+     */
+    public ChatServer(int port, Function<String, Ride> findRideById) {
         this.port = port;
-        this.supabaseUrl = Objects.requireNonNull(supabaseUrl).replaceAll("/+$", "");
-        this.supabaseKey = Objects.requireNonNull(supabaseKey);
-        this.findUserById = Objects.requireNonNull(findUserById);
         this.findRideById = Objects.requireNonNull(findRideById);
     }
 
@@ -185,13 +177,14 @@ public class ChatServer {
                 return reject(conn, "First message must be auth.");
             }
 
-            String userId = verifyToken(field(auth, "token"));
-            User user = (userId == null) ? null : findUserById.apply(userId);
+            // Verified with Supabase Auth; the returned User is marked logged in,
+            // so Chatroom.canAccess() accepts it.
+            User user = User.fromAccessToken(field(auth, "token"));
             if (user == null) {
                 return reject(conn, "Not logged in.");
             }
             return join(conn, socket, user, field(auth, "rideId"));
-        } catch (IOException | RuntimeException e) {
+        } catch (IOException | SQLException | RuntimeException e) {
             closeQuietly(socket);   // timeout, bad request, or malformed JSON
             return null;
         }
@@ -234,29 +227,6 @@ public class ChatServer {
         }
         Ride ride = findRideById.apply(rideId);
         return (ride == null) ? null : getOrCreateRoom(ride);
-    }
-
-    /** Asks Supabase who owns the token. Returns the user ID, or null if the token is invalid. */
-    private String verifyToken(String token) throws IOException {
-        if (token == null || token.isBlank()) {
-            return null;
-        }
-        HttpRequest request = HttpRequest.newBuilder(URI.create(supabaseUrl + "/auth/v1/user"))
-                .timeout(Duration.ofSeconds(5))
-                .header("Authorization", "Bearer " + token)
-                .header("apikey", supabaseKey)
-                .GET()
-                .build();
-        try {
-            HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
-            if (response.statusCode() != 200) {
-                return null;
-            }
-            return field(JsonParser.parseString(response.body()).getAsJsonObject(), "id");
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IOException("Interrupted while verifying token.", e);
-        }
     }
 
     // =====================================================================
