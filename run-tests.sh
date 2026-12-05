@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Compiles everything and runs the backend tests. No Supabase needed: the tests use
-# an in-memory stand-in (TestSupport.FakeDb), selected by SUPABASE_DB_URL=jdbc:fake:test.
+# an in-memory stand-in (TestSupport.FakeDb + FakeAuth), selected by SUPABASE_DB_URL=jdbc:fake:test.
 # MessageTest and UserTest still need the real database and are not run here.
 #
 #   ./run-tests.sh                     all JUnit tests + RideTest
@@ -28,17 +28,18 @@ fi
 
 OUT="$(mktemp -d)"
 trap 'rm -rf "$OUT"' EXIT
-CP="gson-2.11.0.jar:postgresql-42.7.15.jar:error_prone_annotations-2.27.0.jar"
+LIBS="src/main/webapp/WEB-INF/lib"
+CP="$LIBS/gson-2.11.0.jar:$LIBS/postgresql-42.7.15.jar:$LIBS/error_prone_annotations-2.27.0.jar:$SERVLET_JAR"
 
-javac -encoding UTF-8 -cp "$CP:$JUNIT_JAR:$SERVLET_JAR" -d "$OUT" *.java
+javac -encoding UTF-8 -cp "$CP:$JUNIT_JAR" -d "$OUT" src/main/java/*.java src/test/java/*.java
 
 export SUPABASE_DB_URL=jdbc:fake:test
 status=0
 if [ $# -gt 0 ]; then
-  java -jar "$JUNIT_JAR" execute -cp "$OUT:$CP:$SERVLET_JAR" --select-class "$1" --details=tree || status=$?
+  java -jar "$JUNIT_JAR" execute -cp "$OUT:$CP" --select-class "$1" --details=tree || status=$?
 else
-  java -jar "$JUNIT_JAR" execute -cp "$OUT:$CP:$SERVLET_JAR" --scan-classpath "$OUT" --details=tree || status=$?
+  java -jar "$JUNIT_JAR" execute -cp "$OUT:$CP" --scan-classpath "$OUT" --details=tree || status=$?
   echo "== RideTest"
-  java -cp "$OUT:$CP:$SERVLET_JAR" RideTest | tail -1 || status=$?
+  java -cp "$OUT:$CP" RideTest | tail -1 || status=$?
 fi
 exit $status
